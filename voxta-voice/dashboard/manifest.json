@@ -1,0 +1,8 @@
+{
+  "name": "voxta-voice",
+  "label": "Voxta Voice",
+  "description": "TTS and STT engine residency: which Voxta engine is loaded, how many surfaces hold it, and the optional idle-unload timers.",
+  "icon": "Mic",
+  "version": "1.1.0",
+  "api": "plugin_api.py"
+}

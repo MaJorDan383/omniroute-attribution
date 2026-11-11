@@ -1,0 +1,255 @@
+# voxta-voice
+
+Use a running [Voxta](https://voxta.ai) server as Hermes's speech engine — its TTS
+voices and its speech recognition — over Voxta's own HTTP API. No SignalR, no chat
+orchestration, no model files moved: Voxta stays the owner of models and engines.
+
+## Why this works
+
+Voxta's voice stack is reachable over plain HTTP (bearer-authenticated):
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /api/tts/speak` | `{culture, serviceId, parameters, text}` → `audio/wav` |
+| `POST /api/transcription` | multipart field `audio` → `{"text": "..."}` |
+| `GET /api/tts/affects` | supported emotion affects per service |
+| `GET /api/configurations/{id}` | `services.TextToSpeech.defaultServiceId`, `services.SpeechToText.defaultServiceId` |
+
+The plugin talks to those two and nothing else, so latency is one HTTP round trip
+per utterance with no session or connection state to manage.
+
+## Setup
+
+1. In Voxta: **Profile menu → API keys → Create** (keep *Chats* ticked; name it `hermes`).
+   Copy the key — it is shown once.
+2. Configure Hermes:
+
+```bash
+hermes config set tts.provider voxta
+hermes config set stt.provider voxta
+hermes config set plugins.entries.voxta-voice.settings.base_url "http://127.0.0.1:5384"
+hermes plugins enable voxta-voice
+```
+
+Put the key in `.env` rather than `config.yaml`, so it is not stored in plaintext
+alongside ordinary settings:
+
+```bash
+echo 'VOXTA_API_KEY=<voxta key>' >> "$HERMES_HOME/.env"
+```
+
+The API key may also come from `VOXTA_API_KEY` (or `VOXTA_KEY`) in the environment,
+and the base URL from `VOXTA_BASE_URL`.
+
+## Settings
+
+| Key | Default | Meaning |
+|---|---|---|
+| `base_url` | `http://127.0.0.1:5384` | Voxta server root |
+| `api_key` | — | Voxta API key (bearer) |
+| `tts_service_id` | auto | Pin the TTS service instead of reading the default configuration |
+| `culture` | `en-US` | Voice culture passed to `/api/tts/speak` |
+| `parameters` | `{}` | JSON object forwarded as `parameters` (e.g. `{"voice": "..."}`) |
+| `timeout_seconds` | `180` | Per-request timeout; Voxta cold-starts its engine on first use |
+| `tts_unload_after_seconds` | `60` | Idle window before releasing TTS after the last lease (`0` = unload at once) |
+| `stt_unload_after_seconds` | `600` | Idle window for STT when `stt_always_loaded` is false |
+| `stt_always_loaded` | `true` | Keep STT resident regardless of leases — see latency below |
+| `allow_unload` | `false` | Try Voxta's own `DELETE /api/runtime` (needs the **admin role**, not just scopes — see below) |
+| `restart_command` | — | Command that restarts Voxta; the only unload an app key can do |
+| `restart_min_interval_seconds` | `600` | Never restart more often than this, however the idle window expires |
+| `warm_on_lease` | `true` | Acquiring a TTS/STT lease forces a real engine load in the background (see below) |
+| `load_timeout_seconds` | `300` | Ceiling for a cold engine load; Voxta's TTS cold start measured **153 s**, so a normal request timeout aborts the first utterance |
+| `restart_timeout_seconds` | `120` | Timeout for `restart_command` |
+
+Service ids are discovered from the server's default configuration and cached for
+five minutes, so a normal install needs only `base_url` + `api_key`.
+
+## Engine residency (leases)
+
+Hermes owns the policy: `tools/tts_tool_lifecycle.py` and `tools/stt_lease.py`
+call a provider's `warm()` when a surface needs speech and `release()` when it
+lets go. This plugin subscribes to both, so:
+
+- **TTS follows the lease.** Read-aloud / conversation mode on → `warm()` cancels
+  any pending unload. Last lease released → an unload is scheduled
+  `tts_unload_after_seconds` later; taking a lease inside that window cancels it.
+- **STT is resident by default** (`stt_always_loaded: true`). Measured on this
+  host: **94 s cold vs ~0.6 s warm**. A 94-second first utterance is unusable, so
+  the default keeps it loaded. Set `stt_always_loaded: false` to make STT follow
+  the lease like TTS; it then unloads after `stt_unload_after_seconds` of no use.
+  (The "load on demand if cold start is under 3 s" rule does not apply here: cold
+  start is two orders of magnitude above it.)
+
+### The unload caveat, stated plainly
+
+Voxta holds the models in *its* process, so freeing VRAM means asking Voxta.
+Checked against the 1.12 docs and the live server:
+
+- **`DELETE /api/runtime`** ("stop unused instances") is the documented route, and
+  the server exposes it — but it is **role-gated**: an API key gets `403` even
+  after granting every scope in the catalog (`chat`, `inference`,
+  `resources.write`, `sessions.read`, `sessions.write`, `tools.write`,
+  `tools.dangerous`). None of the documented scopes covers it. Only a session
+  authenticated as the admin *user* can call it.
+- **Killing the engine's Python worker does NOT work.** Voxta treats it as a
+  crash: *"The chatterbox process stopped (exit code 1). Unload the module or
+  restart Voxta to start it again."* Every later request fails until restart.
+- **`restart_command` does work**, and is the default mechanism here. It restarts
+  the Voxta server: measured **6.5 GB → 2.7 GB** resident, back up in ~2 s, next
+  request cold-starts the engine. Cost: it interrupts any other Voxta client's
+  chat, which is why it is opt-in rather than the default.
+- With neither configured, the state reads `unsupported` and the chip says so
+  instead of implying the memory came back.
+
+`scripts/restart-voxta.cmd` ships the restart and handles the three things that
+bite when doing this from a plugin: it starts Voxta in its own directory (else it
+dies with *"No Serilog:Using configuration section is defined"*), it uses
+`Start-Process` rather than `start /B` (else the child inherits the caller's pipe
+and the plugin blocks until the server exits), and it never pattern-matches
+`python.exe` (Hermes's own gateway runs on that image name).
+
+**One interaction to know about:** the restart takes the whole server down, so it
+frees *both* engines — an STT unload is not separable from a TTS one when they
+share a Voxta process. With `stt_always_loaded: true` the next transcription
+therefore pays the ~94 s cold start, exactly like the TTS one. If that matters,
+prefer a long `tts_unload_after_seconds` (e.g. 900) over an aggressive one.
+
+## Engine loading and the status chip
+
+Voxta owns the models, and they are expensive to start: **TTS measured 153 s cold**,
+2-3 s warm; STT ~94 s cold, ~0.2 s warm. Hermes calls a provider's `warm()` from the
+Read aloud / conversation toggle and expects it to be quick, so this plugin cannot do
+the load inline and must not pretend the load happened.
+
+The contract:
+
+- `warm()` returns in ~1 ms. It marks the engine **held**, and (with
+  `warm_on_lease`, the default) kicks off a background load.
+- The engine state moves `idle` -> **`loading`** -> `warm` or `error`. `loading` is a
+  real state the status chip renders (spinning icon, "loading…"), because reporting
+  `warm` during the load was the original bug: Read aloud looked ready while the
+  engine was still cold.
+- The warm-up is the cheapest request that forces an instantiation — a one-character
+  TTS utterance (`.`), or 100 ms of silence for STT — and its output is discarded.
+- One in-flight load per engine: repeated acquires reuse it instead of queueing
+  another multi-minute job.
+- A `release()` during a load does not schedule an unload, so the engine cannot be
+  unloaded underneath its own load.
+- Loads use `load_timeout_seconds` (300 s) rather than the request timeout, and the
+  first real utterance uses it too — otherwise the first Read aloud after a Voxta
+  restart dies at the socket timeout before the engine answers.
+- A lease on an engine that is already `warm` (or `unsupported`, i.e. Voxta refused
+  the unload so it is still resident) does **not** re-run the load. Re-toggling Read
+  aloud used to fire another full synthesis every time.
+- `speak-stream` (the desktop's streaming read-aloud path) calls `is_ready()` and
+  starts `warm()` before the first sentence is synthesised, so the load overlaps with
+  the model still generating text instead of landing inside the first sentence.
+  Providers without `is_ready`/`warm` are untouched.
+
+### What does NOT help (measured, don't retry)
+
+- **More VRAM.** The cold load took 146 s with 20 GB free and 6.2 GB free — it is not
+  a VRAM-pressure problem.
+- **Warming the OS page cache.** Reading the 3.5 GB of `Models/Speech` +
+  `Models/Transcription` weights first (2.5 GB/s, so 1.4 s) then loading still took
+  151.8 s — identical to cold-disk 146 s. An earlier 146 -> 77 s observation was a
+  coincidence (it tracked *how recently the engine had run*, not the file cache).
+  That code was written, measured, and removed rather than shipped as a placebo.
+- **Unloading TTS to save VRAM.** The engine costs ~3.6 GB (4.2 -> 7.7 GB measured)
+  but costs 70-150 s to bring back, so `restart_command` stays empty by default.
+
+### Concurrency
+
+The HTTP connection is pooled (`LifoQueue`, max 8) rather than shared. A single
+shared connection serialized callers, so a 70 s engine load blocked the status-chip
+poll and STT behind it (measured 3.03 s of blocking, now 0.04 s).
+
+Set `warm_on_lease: false` to go back to pure bookkeeping (no forced load) on a host
+where Voxta keeps its engines resident anyway.
+
+## Why there is no SignalR client
+
+The chat pipeline (emotion-in, turn detection) is only reachable over SignalR, and
+it does not work from a plugin, so nothing here tries. Kept as findings, because
+rediscovering them is expensive:
+
+| Blocker | Detail |
+|---|---|
+| Ticket is single-use | One ticket per connection. The hub consumes one, the audio socket needs its own. |
+| Audio socket needs a session | `?sessionId=<id>&access_token=<ticket>` — without `sessionId` the socket closes on the first frame. |
+| Frames are not raw PCM-first | First frame is JSON `{"contentType":"audio/wav","sampleRate":16000,"channels":1,"bitsPerSample":16,"bufferMilliseconds":30}`, then 30 ms of 16-bit mono PCM. |
+| `audio:read` is a real scope | Not in the API-key scope catalog. `inspectAudioInput` is refused without it. |
+| The scope comes from the **role** | Probing every role: `role:app` → no `audio:read`; **`role:inspector` has both `audio:read` and `broadcast:read`**; `role:provider` → no. Granting `audio:read` to the API key does nothing — the role gates it. |
+| `subscribeToChat` needs `broadcast:read` | So a single `role:app` connection cannot subscribe to its own chat's audio. |
+
+A two-connection arrangement (one `role:app` to start the chat, one `role:inspector`
+for audio) does flip `recordingStatus` to `true`, but the server then produced
+**zero** `speechRecognition*` messages. The log explains why:
+
+```
+[Voxta.Modules.NAudio INF] Recording with NAudio using device Voicemeeter Out B2
+[Voxta.Core INF] Starting speech transcription (Playground)
+Cannot enable speech to text because the input service is missing or disabled
+```
+
+The configured `AudioInput` is **NAudio** (the server's own capture device), not the
+client stream, so streamed audio is accepted and discarded while the chat's STT keeps
+listening to the local mic. Fixing that means pointing Voxta's **Audio Input** at the
+client (`WebSocketStream`) — a server-side setting, not a plugin change — which is why
+the client was removed rather than shipped half-working.
+
+## Emotion and turn detection: what actually comes through
+
+Verified against a live server, not inferred from docs:
+
+- **TTS affect: works.** `synthesize(..., affect="Angry")` forwards
+  `parameters.affect`; the request returns audio. `GET /api/tts/affects` reports
+  an empty list for Chatterbox, so engines may ignore it.
+- **TTS paralinguistic tags: work.** Text containing `<laugh>`, `<sigh>`,
+  `<gasp>` etc. is rendered (Voxta maps `*laugh*` → `<laugh>` and similar).
+- **STT emotion annotations: do NOT come through.** SenseVoice has
+  `AnnotateEmotions: true` and `AnnotateAudioEvents: true` in its own config, but
+  `POST /api/transcription` returns bare `{"text": ...}` — no emotion or audio
+  event fields, and no query parameter changes that.
+- **Turn detection: not exposed.** It is a chat-session module (it decides when
+  the user stopped speaking inside Voxta's own chat loop). The standalone
+  transcription endpoint takes a file and returns text; there is no turn
+  boundary to detect.
+
+So: emotion *out* of TTS is available; emotion *in* from STT and turn detection
+are not, on this API surface. Both of the latter live in Voxta's **chat pipeline**:
+
+- SenseVoice's emotion/audio-event annotations are consumed by the chat session and
+  applied to the reply's TTS; they are not returned by the standalone
+  transcription endpoint (confirmed: `{"text": "..."}` only, with and without
+  `?annotate`/`?emotions`/`?format=detailed`).
+- Turn detection is documented as living under **Speech Transcription → Turn
+  Detection** and exists to extend/replace the *silence* wait on a live mic. It
+  needs a live stream and a chat session; a file→text call has no turn boundary.
+
+Using either from Hermes means driving Voxta's chat session (SignalR) instead of
+these two endpoints — the larger build scoped separately.
+
+## Status bar
+
+The desktop chip (`desktop/plugin.js`, `statusBar.right`, order 30) shows which
+engine is resident and how many leases hold it, and carries the idle-unload
+timers as menu items. It reads `GET /api/plugins/voxta-voice/status`, which
+serves the JSON file the agent half writes on every lease change
+(`cache/voxta-voice/_engine_state.json`) — the chip renders in the dashboard
+process while leases run in the agent process.
+
+## Behaviour
+
+- **TTS** returns 24 kHz mono WAV; the file extension is corrected to `.wav`
+  regardless of what the caller asked for. Failures raise, so Hermes reports them.
+- **STT** always returns the standard envelope and never raises; a down server or a
+  rejected key becomes `{"success": false, "error": "..."}`.
+- `is_available()` is credential-only — no network call — so pickers stay fast.
+
+## Notes
+
+- Voxta cold-starts a TTS engine on the first request after idle; that one call can
+  take tens of seconds. Later calls are fast.
+- Both providers register under the name `voxta`; a built-in with that name would
+  win, but none exists.
