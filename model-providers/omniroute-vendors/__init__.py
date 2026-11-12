@@ -156,10 +156,9 @@ class _VendorProfile(ProviderProfile):
         catalog = _safe(lambda: cat.catalog(), None)
         if catalog is None or not catalog.models:
             return list(self.fallback_models) or None
-        models = [
-            model.id for model in catalog.models.values()
-            if model.vendor == self.vendor and model.is_chat
-        ]
+        # `vendor_models` already filters to chat models AND collapses the alias
+        # twins OmniRoute lists (`cl/x` + `cline/x`) so a model appears once.
+        models = _safe(lambda: catalog.vendor_models(self.vendor), None) or []
         # Combos lead their row so the `auto/*` entry points are the first thing seen.
         if self.vendor == cat.COMBO_OWNED_BY:
             models.sort()

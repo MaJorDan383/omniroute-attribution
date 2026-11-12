@@ -91,6 +91,62 @@ VENDOR_DISPLAY_NAMES: dict[str, str] = {
 # ── Catalog model ──────────────────────────────────────────────────────────
 
 
+# OmniRoute lists the same upstream model twice for most vendored providers: once
+# under a short alias prefix (`cl/…`, `kc/…`, `nous/…`) and once under the full
+# vendor key (`cline/…`, `kilocode/…`, `nous-research/…`). Both ids route to the
+# same upstream, so every vendor row showed each model twice. `_vendor_listing`
+# collapses each twin group to one id, preferring the full vendor key.
+_NO_THINK_WRAPPER = "no-think/"
+
+
+def _split_listing_id(model_id: str) -> tuple[str, str, str | None]:
+    """`(wrapper, prefix, tail)` for an id: `no-think/gc/x` -> (`no-think/`, `gc`, `x`).
+
+    `tail` is None for ids with no prefix at all (a bare combo like `Hand Picked`),
+    which are never alias twins and are kept untouched.
+    """
+    wrapper = ""
+    rest = model_id
+    if rest.startswith(_NO_THINK_WRAPPER):
+        wrapper = _NO_THINK_WRAPPER
+        rest = rest[len(wrapper):]
+    prefix, sep, tail = rest.partition("/")
+    if not sep:
+        return (wrapper, rest, None)
+    return (wrapper, prefix, tail)
+
+
+def _vendor_listing(ids: list[str], vendor: str) -> list[str]:
+    """Alias/full-key twins collapsed to one id each, keeping catalog order.
+
+    The survivor of a twin group is the id whose prefix IS the vendor key
+    (`cline/anthropic/x` beats `cl/anthropic/x`); otherwise the longest prefix wins.
+    Ids with no twin are returned unchanged and in their original position.
+    """
+    vendor_key = vendor.strip().lower()
+    keep: dict[tuple[str, str], int] = {}
+    ranks: dict[int, tuple[int, int]] = {}
+
+    for index, model_id in enumerate(ids):
+        wrapper, prefix, tail = _split_listing_id(model_id)
+        if tail is None:
+            keep[("", model_id)] = index
+            continue
+        key = (wrapper, tail)
+        rank = (1 if prefix.lower() == vendor_key else 0, len(prefix))
+        previous = keep.get(key)
+        if previous is None:
+            keep[key] = index
+            ranks[index] = rank
+        elif rank > ranks.get(previous, (0, 0)):
+            ranks.pop(previous, None)
+            keep[key] = index
+            ranks[index] = rank
+
+    survivors = set(keep.values())
+    return [model_id for index, model_id in enumerate(ids) if index in survivors]
+
+
 @dataclass(frozen=True)
 class OmniModel:
     """One routable model on the OmniRoute catalog."""
@@ -102,6 +158,17 @@ class OmniModel:
     supports_tools: bool = False
     supports_reasoning: bool = False
     output_modalities: tuple[str, ...] = ("text",)
+
+    @property
+    def listing_prefix(self) -> str:
+        """The id's leading segment, excluding the `no-think/` wrapper (`cl` in `no-think/cl/x`)."""
+        return _split_listing_id(self.id)[1]
+
+    @property
+    def listing_tail(self) -> str:
+        """The id minus its prefix (`anthropic/claude-opus-5` in `cline/anthropic/claude-opus-5`)."""
+        tail = _split_listing_id(self.id)[2]
+        return self.id if tail is None else tail
 
     @property
     def is_combo(self) -> bool:
@@ -126,15 +193,31 @@ class OmniCatalog:
     models: dict[str, OmniModel] = field(default_factory=dict)
     fetched_at: float = 0.0
     source: str = "empty"  # "live" | "cached" | "disk" | "empty"
+    _listing: dict[str, list[str]] | None = field(default=None, repr=False, compare=False)
 
     def vendors(self) -> dict[str, list[str]]:
-        """Vendor -> its chat model ids in catalog order, combos included as `combo`."""
-        out: dict[str, list[str]] = {}
+        """Vendor -> its chat model ids in catalog order, combos included as `combo`.
+
+        Alias/full-key twins (`cl/x` and `cline/x`) are collapsed so no vendor row
+        lists the same upstream model twice.
+        """
+        if self._listing is not None:
+            return {vendor: list(ids) for vendor, ids in self._listing.items()}
+
+        grouped: dict[str, list[str]] = {}
         for model in self.models.values():
             if not model.is_chat:
                 continue
-            out.setdefault(model.vendor, []).append(model.id)
-        return out
+            grouped.setdefault(model.vendor, []).append(model.id)
+
+        self._listing = {
+            vendor: _vendor_listing(ids, vendor) for vendor, ids in grouped.items()
+        }
+        return {vendor: list(ids) for vendor, ids in self._listing.items()}
+
+    def vendor_models(self, vendor: str) -> list[str]:
+        """One vendor's listing (deduped, chat-only) — the model picker's view of it."""
+        return list(self.vendors().get(vendor) or [])
 
     def combos(self) -> set[str]:
         return {m.id for m in self.models.values() if m.is_combo}

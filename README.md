@@ -46,14 +46,21 @@ om                     2,072 models in one flat list
 After:
 
 ```
-OmniRoute · Cline           1,250 models
-OmniRoute · Nous Research     178
+OmniRoute · Cline             625 models
+OmniRoute · Nous Research      89
 OmniRoute · Routeway          125
-OmniRoute · CommandCode       110
-OmniRoute · NVIDIA NIM         70
-OmniRoute · OmniRoute Combos   46
-… 26 vendor rows, 2,071 chat models total
+OmniRoute · CommandCode        55
+OmniRoute · NVIDIA NIM         75
+OmniRoute · OmniRoute Combos   47
+… 25 vendor rows, 1,244 distinct chat models total
 ```
+
+OmniRoute lists most vendored models twice — once under a short alias prefix
+(`cl/…`, `kc/…`, `nous/…`) and once under the full vendor key (`cline/…`,
+`kilocode/…`, `nous-research/…`). Both ids carry the same `owned_by`, so a naive
+vendor filter lists each model twice in its row (measured: 2,109 chat ids, 865
+duplicate twins). The catalog collapses each twin pair to the full-key id; the
+alias ids stay resolvable for the attribution footer.
 
 And a combo reply ends with the route it actually took:
 
