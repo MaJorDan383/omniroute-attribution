@@ -40,7 +40,11 @@ const MENU_LABEL =
   'px-2 py-1 text-[0.6875rem] font-semibold uppercase tracking-wide text-muted-foreground'
 
 function label(state) {
-  if (!state || !state.ok) return 'Voxta'
+  if (!state || !state.ok) {
+    // A stale/dead agent half used to render as "Voxta idle", indistinguishable
+    // from a healthy quiet engine. Say which it is instead.
+    return state && state.reason ? 'Voxta offline' : 'Voxta'
+  }
   // `loading` is a real engine load in progress (Voxta takes minutes cold), so
   // it must be visible — reporting "warm" during it is what made Read aloud
   // look ready while the engine was still starting.
@@ -65,6 +69,7 @@ function VoxtaChip({ ctx }) {
   const busy = state.ok && (state.tts === 'loading' || state.stt === 'loading'
     || state.tts_loading || state.stt_loading)
   const hot = state.ok && (state.tts === 'warm' || state.stt === 'warm')
+  const offline = !state.ok && Boolean(state.reason)
 
   const save = (patch) => {
     ctx
@@ -81,7 +86,8 @@ function VoxtaChip({ ctx }) {
           variant: 'ghost',
           size: 'sm',
           className: cn('hermes-voxta-chip', hot && 'hermes-voxta-chip-hot',
-            busy && 'hermes-voxta-chip-busy'),
+            busy && 'hermes-voxta-chip-busy', offline && 'hermes-voxta-chip-offline'),
+          title: offline ? `Voxta agent half: ${state.reason}` : undefined,
           children: [
             jsx(Codicon, {
               name: busy ? 'Sync~spin' : hot ? 'Mic' : 'MicOff',
@@ -96,21 +102,26 @@ function VoxtaChip({ ctx }) {
         className: 'w-64',
         children: [
           jsx('div', { className: MENU_LABEL, children: 'Voxta speech engines' }),
-          jsx('div', {
-            className: 'px-2 pb-1 text-xs text-muted-foreground space-y-1',
-            children: [
-              jsx('div', {
-                children: `TTS: ${state.ok ? state.tts : '—'}${
-                  state.tts_leases ? ` (${state.tts_leases} lease)` : ''
-                }`
-              }),
-              jsx('div', {
-                children: `STT: ${state.ok ? state.stt : '—'}${
-                  state.stt_leases ? ` (${state.stt_leases} lease)` : ''
-                }`
-              })
-            ]
-          }),
+          offline
+            ? jsx('div', {
+              className: 'px-2 pb-1 text-xs text-muted-foreground',
+              children: `No agent reporting: ${state.reason}`
+            })
+            : jsx('div', {
+              className: 'px-2 pb-1 text-xs text-muted-foreground space-y-1',
+              children: [
+                jsx('div', {
+                  children: `TTS: ${state.ok ? state.tts : '—'}${
+                    state.tts_leases ? ` (${state.tts_leases} lease)` : ''
+                  }`
+                }),
+                jsx('div', {
+                  children: `STT: ${state.ok ? state.stt : '—'}${
+                    state.stt_leases ? ` (${state.stt_leases} lease)` : ''
+                  }`
+                })
+              ]
+            }),
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Idle unload' }),
           jsx(DropdownMenuItem, {
@@ -144,6 +155,7 @@ const CHIP_CSS = `
 .hermes-voxta-chip-icon { font-size: 12px; opacity: .7; }
 .hermes-voxta-chip-hot .hermes-voxta-chip-icon { opacity: 1; }
 .hermes-voxta-chip-busy .hermes-voxta-chip-icon { opacity: 1; animation: hermes-voxta-spin 1.2s linear infinite; }
+.hermes-voxta-chip-offline .hermes-voxta-chip-label { opacity: .6; }
 @keyframes hermes-voxta-spin { to { transform: rotate(360deg); } }
 .hermes-voxta-chip-label { white-space: nowrap; }
 `

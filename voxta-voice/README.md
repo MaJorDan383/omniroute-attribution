@@ -77,6 +77,17 @@ lets go. This plugin subscribes to both, so:
   host: **94 s cold vs ~0.6 s warm**. A 94-second first utterance is unusable, so
   the default keeps it loaded. Set `stt_always_loaded: false` to make STT follow
   the lease like TTS; it then unloads after `stt_unload_after_seconds` of no use.
+
+  **But on current Hermes builds no STT lease is ever signalled.** The host's
+  `tools/stt_lease.py` only warms the built-in `local`/`local_command` engines and
+  returns `noop` for a plugin provider, and `POST /api/audio/stt-lease` routes
+  through that same function. Verified live: `acquire_stt_lease()` on this plugin
+  returns `{"provider": "voxta", "warmed": false, "action": "noop"}`. So `warm()`
+  and `release()` here are forward-compatibility, not a working control surface:
+  STT residency is driven by *evidence* (a transcription that actually succeeded),
+  and the chip shows `idle` until the first real transcription regardless of
+  `stt_always_loaded`. `stt_unload_after_seconds` has no effect today for the same
+  reason — nothing ever calls `release("stt")`.
   (The "load on demand if cold start is under 3 s" rule does not apply here: cold
   start is two orders of magnitude above it.)
 
@@ -133,18 +144,27 @@ The contract:
   TTS utterance (`.`), or 100 ms of silence for STT — and its output is discarded.
 - One in-flight load per engine: repeated acquires reuse it instead of queueing
   another multi-minute job.
-- A `release()` during a load does not schedule an unload, so the engine cannot be
-  unloaded underneath its own load.
+- A `release()` during a load cannot arm a timer (there is nothing loaded to
+  unload yet), so the release is **deferred**: when the load lands,
+  `finish_warmup()` sees the engine is unleased and arms the idle timer then.
+  Without that re-check the engine finished loading and stayed resident with zero
+  leases and no timer — leaked VRAM that nothing would ever reclaim.
 - Loads use `load_timeout_seconds` (300 s) rather than the request timeout, and the
   first real utterance uses it too — otherwise the first Read aloud after a Voxta
   restart dies at the socket timeout before the engine answers.
 - A lease on an engine that is already `warm` (or `unsupported`, i.e. Voxta refused
   the unload so it is still resident) does **not** re-run the load. Re-toggling Read
   aloud used to fire another full synthesis every time.
-- `speak-stream` (the desktop's streaming read-aloud path) calls `is_ready()` and
-  starts `warm()` before the first sentence is synthesised, so the load overlaps with
-  the model still generating text instead of landing inside the first sentence.
-  Providers without `is_ready`/`warm` are untouched.
+- **A real synthesis or transcription is residency evidence.** `synthesize()` and
+  `transcribe()` call `mark_warm()`, so the state reflects an engine that is
+  demonstrably answering rather than only one that was leased. Before this, a
+  successful synthesis left the state at `idle`: `is_ready()` returned False on a
+  hot engine and the next `warm()` paid for a load it did not need.
+- `is_ready()` is part of the provider surface the host probes before streaming
+  speech. This build's `speak-stream` path does **not** call it (nor `warm()` per
+  reply — the `/api/audio/tts-lease` toggle is what warms), so a cold engine still
+  pays its load inside the first sentence of a reply that never toggled Read aloud.
+  Do not add a per-reply warmth mechanism to this plugin; it would have no caller.
 
 ### What does NOT help (measured, don't retry)
 
@@ -239,17 +259,62 @@ serves the JSON file the agent half writes on every lease change
 (`cache/voxta-voice/_engine_state.json`) — the chip renders in the dashboard
 process while leases run in the agent process.
 
+That file is a cross-process handoff, so it can outlive its writer. Two guards
+keep the chip honest, and both matter on a host where the agent process is
+restarted more often than the dashboard:
+
+- The agent half republishes every 20 s even when nothing changes (a heartbeat),
+  and writes with `write-then-rename` so a poll never reads a half-written file.
+- The route rejects a state older than 90 s, or whose `agent_pid` is no longer
+  running (`OpenProcess`/`GetExitCodeProcess` on Windows — `os.kill(pid, 0)` kills
+  the process there, so it is never used as a liveness probe).
+
+Without those, a dead agent's final write rendered as a live `TTS loading…`
+indefinitely: the file said `loading` with one lease, and the chip believed it.
+
+When the state is stale the chip reads **Voxta offline** and its menu names the
+reason instead of showing numbers from the fossil file.
+
 ## Behaviour
 
 - **TTS** returns 24 kHz mono WAV; the file extension is corrected to `.wav`
   regardless of what the caller asked for. Failures raise, so Hermes reports them.
+- **TTS audio is voice-bubble eligible** (`voice_compatible = True`): Hermes
+  converts the WAV to Opus when the platform wants a bubble, so Telegram gets a
+  native voice message instead of a file attachment. Verified through the real
+  tool path: `text_to_speech_tool` returns an `.ogg` with `[[audio_as_voice]]`.
 - **STT** always returns the standard envelope and never raises; a down server or a
   rejected key becomes `{"success": false, "error": "..."}`.
 - `is_available()` is credential-only — no network call — so pickers stay fast.
 
+## Testing
+
+`tests/test_voxta_voice.py` runs fully offline — the HTTP client is faked, so no
+Voxta server is needed. It covers the things that broke here and would break again
+silently:
+
+```bash
+python -m pytest tests/ -q          # 23 passed
+```
+
+- WAV placeholder-size repair (including the odd-length body and honest-file
+  cases) using bytes captured from a live server.
+- `release()` arriving mid-load still leads to an unload, with both a zero and a
+  positive idle window.
+- A successful `synthesize()` / `transcribe()` marks the engine warm, and a
+  `warm()` on an engine that just spoke does not re-synthesise.
+- The dashboard route rejects a stale file and a dead `agent_pid`, and serves a
+  fresh one.
+- `plugin.yaml` and `dashboard/manifest.json` versions match.
+
+The suite needs `pytest` and `fastapi`; it does not use the plugin's runtime deps.
+
 ## Notes
 
 - Voxta cold-starts a TTS engine on the first request after idle; that one call can
-  take tens of seconds. Later calls are fast.
+  take tens of seconds. Later calls are fast. Cold starts **vary with how recently
+  the engine ran** — measured 153 s on one day, 113 s on another, 3.3 s warm, with
+  no code change. Treat the numbers above as order-of-magnitude, not constants.
 - Both providers register under the name `voxta`; a built-in with that name would
   win, but none exists.
+

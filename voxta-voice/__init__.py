@@ -43,7 +43,6 @@ DEFAULT_BASE_URL = "http://127.0.0.1:5384"
 DEFAULT_CULTURE = "en-US"
 _DISCOVERY_TTL_SECONDS = 300.0
 
-
 # --------------------------------------------------------------------------- HTTP
 
 
@@ -55,7 +54,9 @@ def _is_transient(reason: Any) -> bool:
     if errno in (10061, 10054, 10053, 111, 61):
         return True
     msg = str(reason).lower()
-    return any(tok in msg for tok in ("connection refused", "connection reset", "timed out", "timeout", "temporarily unavailable"))
+    return any(tok in msg for tok in (
+        "connection refused", "connection reset", "timed out", "timeout",
+        "temporarily unavailable"))
 
 
 def _fix_wav_sizes(raw: bytes) -> bytes:
@@ -163,7 +164,6 @@ class VoxtaClient:
                 conn.close()
             except Exception:  # noqa: BLE001
                 pass
-
 
     # -- low level ---------------------------------------------------------
     def _request(self, path: str, *, data: bytes | None = None,
@@ -328,7 +328,6 @@ class VoxtaClient:
         payload = json.loads(raw.decode("utf-8")) if raw else {}
         return str(payload.get("text") or "").strip()
 
-
 # ---------------------------------------------------------------- engine state
 
 
@@ -475,46 +474,104 @@ class EngineState:
         return True
 
     def finish_warmup(self, kind: str, ok: bool, error: str = "") -> None:
-        """Record the outcome of a background load."""
+        """Record the outcome of a background load, then settle the lease.
+
+        A release that arrived mid-load could not arm an unload timer (the
+        engine was not loaded yet), so this is where a finished load learns
+        that nobody wants it any more.
+        """
+        unload_now = False
         with self._lock:
             self._warmup_inflight[kind] = False
             setattr(self, f"{kind}_state", "warm" if ok else "error")
             if error:
                 self.last_error = error
+            if ok and not self._held[kind] and not (kind == "stt" and self._stt_resident()):
+                unload_now = self._arm_unload_locked(kind) <= 0
         self._notify()
+        if unload_now:
+            self.unload(kind)
 
     def is_loading(self, kind: str) -> bool:
         with self._lock:
             return bool(self._warmup_inflight.get(kind))
 
+    # -- residency policy helpers ------------------------------------------
+    def _stt_resident(self) -> bool:
+        """True when STT is meant to stay loaded regardless of leases."""
+        return self._live("stt_always_loaded", 1.0 if self.stt_always_loaded else 0.0) > 0
+
+    def _unload_window(self, kind: str) -> float:
+        return (self._live("tts_unload_after_seconds", self.tts_unload_after)
+                if kind == "tts"
+                else self._live("stt_unload_after_seconds", self.stt_unload_after))
+
+    def _arm_unload_locked(self, kind: str) -> float:
+        """Arm the idle-unload timer for *kind*; returns the window it used.
+
+        Caller holds ``_lock`` and unloads inline when the window is ``0`` (no
+        timer can express "now"). Safe to call with the lock held: a positive
+        window means the timer thread does nothing until it expires.
+        """
+        self._cancel_locked(kind)
+        window = self._unload_window(kind)
+        if window > 0:
+            timer = threading.Timer(window, self._unload_after_idle, args=(kind,))
+            timer.daemon = True
+            self._timers[kind] = timer
+            timer.start()
+        return window
+
+    def mark_warm(self, kind: str) -> None:
+        """Record positive evidence that the engine is resident.
+
+        A successful synthesis or transcription is proof, and it is the *only*
+        proof available for STT: the host never calls ``warm()``/``release()``
+        on a plugin transcription provider (``tools/stt_lease.py`` only handles
+        the built-in ``local``/``local_command`` names), so no lease signal ever
+        arrives. State therefore follows evidence for both engines.
+        """
+        rearm = False
+        with self._lock:
+            setattr(self, f"{kind}_state", "warm")
+            self.loaded_at[kind] = time.time()
+            if kind == "tts":
+                self.last_tts_use = time.time()
+            else:
+                self.last_stt_use = time.time()
+            # A call that just succeeded disproves whatever the last failure said.
+            self.last_error = ""
+            # Use inside a running idle window restarts it: unloading an engine
+            # moments after it spoke is not what "idle" means. Only an already
+            # armed window is refreshed — this never arms one on a hot engine.
+            if not self._held[kind] and kind in self._timers:
+                rearm = self._arm_unload_locked(kind) <= 0
+        self._notify()
+        if rearm:
+            self.unload(kind)
 
     def release(self, kind: str) -> None:
         """The last lease went away: schedule an unload after the idle window."""
+        unload_now = False
         with self._lock:
             was_held = self._held[kind]
             self._held[kind] = False
-            if kind == "stt" and self._live("stt_always_loaded", 1.0 if self.stt_always_loaded else 0.0):
+            if kind == "stt" and self._stt_resident():
                 return
             # A release for something never acquired is a no-op: surfaces are
             # allowed to call it unconditionally.
             if not was_held:
                 return
-            # Don't schedule an unload while the engine is still loading: the
-            # load would finish after the unload and leave the two out of sync.
-            if self._warmup_inflight.get(kind):
-                return
-            window = (self._live("tts_unload_after_seconds", self.tts_unload_after)
-                      if kind == "tts"
-                      else self._live("stt_unload_after_seconds", self.stt_unload_after))
-            self._cancel_locked(kind)
-        if window <= 0:
+            # Nothing is loaded yet, so there is nothing to unload: a timer
+            # armed now would fire while the load is still running. The release
+            # is deferred instead — finish_warmup() re-checks the lease and arms
+            # the timer once the load lands. Returning here without that
+            # re-check left the engine loaded, unleased and timer-less forever.
+            if not self._warmup_inflight.get(kind):
+                unload_now = self._arm_unload_locked(kind) <= 0
+        if unload_now:
             self.unload(kind)
             return
-        timer = threading.Timer(window, self._unload_after_idle, args=(kind,))
-        timer.daemon = True
-        with self._lock:
-            self._timers[kind] = timer
-        timer.start()
         self._notify()
 
     def _unload_after_idle(self, kind: str) -> None:
@@ -601,14 +658,6 @@ class EngineState:
                 self.last_error = str(exc)
             return False
 
-    def note_use(self, kind: str) -> None:
-        """Record that a synthesis/transcription actually ran."""
-        with self._lock:
-            if kind == "tts":
-                self.last_tts_use = __import__("time").time()
-            else:
-                self.last_stt_use = __import__("time").time()
-
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -623,7 +672,6 @@ class EngineState:
                 "stt_loading": bool(self._warmup_inflight.get("stt")),
                 "last_error": self.last_error,
             }
-
 
 # ----------------------------------------------------------------- TTS provider
 
@@ -689,33 +737,22 @@ class VoxtaTTS(TTSProvider):
             self._state.release("tts")
 
     def is_ready(self) -> bool:
-        """True when the engine is loaded or Voxta refused to unload it."""
+        """True when the engine is loaded or Voxta refused to unload it.
+
+        Part of the provider contract the host's streaming paths probe for;
+        ``mark_warm`` keeps it honest after a real synthesis.
+        """
         if self._state is None:
             return True
         with self._state._lock:
             return self._state.tts_state in ("warm", "unsupported")
 
-    def warm_with(self, text: str) -> None:
-        """Start the engine load using the text that is about to be spoken.
-
-        Called as soon as the reply text is known (before TTS chunking starts), so
-        the minutes-long cold load overlaps with the rest of read-aloud setup.
-        Ignored when the engine is already warm — only a cold/errored engine pays.
-        """
-        if self._state is None or not text:
-            return
-        with self._state._lock:
-            ready = getattr(self._state, "tts_state") in ("warm", "loading")
-            inflight = self._state._warmup_inflight.get("tts")
-        if ready or inflight:
-            return
-        self._state.warm("tts")
-        self._state.kick_warmup("tts", lambda: self._load_engine(text[:200]))
-
-    # Voxta returns 24 kHz WAV; Hermes re-encodes for voice bubbles itself.
+    # Voxta returns 24 kHz mono WAV. Hermes converts to Opus for voice bubbles
+    # when a provider opts in, so declare it: the audio is ordinary speech and
+    # Telegram renders it as a voice bubble instead of a file attachment.
     @property
     def voice_compatible(self) -> bool:
-        return False
+        return True
 
     def is_available(self) -> bool:
         return bool(self._client.api_key)
@@ -763,9 +800,12 @@ class VoxtaTTS(TTSProvider):
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(audio)
         if self._state is not None:
-            self._state.note_use("tts")
+            # Audio came back: the engine is demonstrably resident. Recording
+            # only a timestamp left the state "idle" after a real synthesis,
+            # so is_ready() lied and the next warm() paid for a load it did not
+            # need.
+            self._state.mark_warm("tts")
         return str(out)
-
 
 # ----------------------------------------------------------------- STT provider
 
@@ -803,6 +843,11 @@ class VoxtaSTT(TranscriptionProvider):
 
         A silent 100 ms of 16 kHz mono PCM is the cheapest request that makes
         Voxta load the recognizer; the transcript is discarded.
+
+        Kept even though the host does not currently call a plugin provider's
+        ``warm()``: ``stt.always_loaded``/``stt_unload_after_seconds`` are part
+        of the provider surface, and a host build that does signal leases gets a
+        working cold start instead of nothing.
         """
         _rate = 16000
         silence = b"\x00" * (_rate * 2 // 10)   # 100 ms, 16-bit mono
@@ -829,7 +874,9 @@ class VoxtaSTT(TranscriptionProvider):
             }.get(path.suffix.lower(), "application/octet-stream")
             text = self._client.transcribe(audio, path.name, content_type)
             if self._state is not None:
-                self._state.note_use("stt")
+                # The recognizer answered: it is resident. This is the only
+                # residency evidence STT ever produces (see mark_warm).
+                self._state.mark_warm("stt")
             return {"success": True, "transcript": text, "provider": self.name, "error": ""}
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -842,7 +889,6 @@ class VoxtaSTT(TranscriptionProvider):
         except Exception as exc:  # noqa: BLE001 - envelope must not raise
             return {"success": False, "transcript": "", "provider": self.name,
                     "error": f"Voxta transcription failed: {exc}"}
-
 
 # ------------------------------------------------------------------ registration
 
@@ -971,9 +1017,23 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
     state._publisher = _publish_state
     _publish_state(state)
 
+    # Keep the file fresh while idle: a chip that only sees writes on state
+    # changes cannot distinguish a quiet agent from a dead one.
+    stop_heartbeat = threading.Event()
+
+    def _heartbeat() -> None:
+        while not stop_heartbeat.wait(_heartbeat_seconds()):
+            _publish_state(state)
+
+    threading.Thread(target=_heartbeat, name="voxta-state-heartbeat", daemon=True).start()
+
+    def _shutdown() -> None:
+        stop_heartbeat.set()
+        client.close()
+
     # Release the pooled HTTP connection when the plugin is disabled/reloaded.
     try:
-        ctx.on_unload(client.close)
+        ctx.on_unload(_shutdown)
     except Exception:  # noqa: BLE001 - older hosts may not expose the hook
         pass
 
@@ -992,18 +1052,34 @@ def _publish_state(state: "EngineState") -> None:
     Best-effort by design: a failed write must never break plugin loading.
     """
     try:
-        import time as _time
         home = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes"))
         out_dir = home / "cache" / "voxta-voice"
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             **state.snapshot(),
-            "updated_at": _time.time(),
+            "updated_at": time.time(),
+            # Identifies THIS process. The chip uses it to tell a live agent
+            # apart from a dead one whose last write is still on disk — a stale
+            # file used to render as a live "TTS loading…" forever.
+            "agent_pid": os.getpid(),
             "base_url": state.client.base_url,
         }
-        (out_dir / "_engine_state.json").write_text(json.dumps(payload), encoding="utf-8")
+        target = out_dir / "_engine_state.json"
+        # Write beside the target and replace, so a poll never reads half a file.
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, target)
     except Exception as exc:  # noqa: BLE001 - telemetry only
         logger.debug("voxta-voice: could not publish engine state: %s", exc)
+
+
+def _heartbeat_seconds() -> float:
+    """How often to re-publish while nothing changes (``state_heartbeat_seconds``).
+
+    Without this the file only changes when a lease or engine state does, so a
+    healthy idle agent looks identical to a dead one.
+    """
+    return 20.0
 
 
 def engine_state(ctx) -> EngineState | None:  # noqa: ANN001 - for the dashboard half
