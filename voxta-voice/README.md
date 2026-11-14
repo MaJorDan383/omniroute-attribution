@@ -246,12 +246,15 @@ Verified against a live server, not inferred from docs:
   ~0.4 s and change crest factor by ~0.1. Any A/B of a "dynamics" parameter needs
   repeats; single-render comparisons are noise, which is why an earlier
   exaggeration sweep here looked inconclusive.
-- **`exaggeration` does change delivery but not measurably monotonically.** A
-  4-way sweep (0.2 / 0.5 / 0.8 / 1.2, same text) produced loudness ranges of
-  75/58/64/79 dB — no trend, because the engine's sampling variance is the same
-  order as the effect. It is worth setting if the *character* sounds better to
-  you, but do not expect a dial: verify by ear, and change one value at a time
-  with repeats. The same applies to `cfg_weight`.
+- **`exaggeration` does change delivery but is not a measurable dial.** Two
+  independent metrics disagree at single-render precision: a 4-way loudness-range
+  sweep gave 75/58/64/79 dB (no trend), and a crest-factor sweep gave
+  2.68/2.30/2.30/1.99 — which *looks* monotonic, but re-running it with 5
+  repetitions per setting gives 2.19/2.57/2.42/2.54 with standard deviations of
+  0.22-0.69, i.e. spread between settings no larger than the noise within one
+  setting. So the apparent trend was sampling variance. Set it by ear if the
+  character suits you, one value at a time; do not expect a predictable response.
+  The same applies to `cfg_weight`.
 - **The reliable expressiveness levers**, in order of effect: `affect`
   (`angry`, `thrilled`, `whispering`, … — measured to change both duration and
   output bytes), paralinguistic tags in the text (`<laugh>`, `<sigh>` — +0.12 s on
