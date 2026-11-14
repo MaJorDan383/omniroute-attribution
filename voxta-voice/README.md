@@ -49,7 +49,8 @@ and the base URL from `VOXTA_BASE_URL`.
 | `api_key` | — | Voxta API key (bearer) |
 | `tts_service_id` | auto | Pin the TTS service instead of reading the default configuration |
 | `culture` | `en-US` | Voice culture passed to `/api/tts/speak` |
-| `parameters` | `{}` | JSON object forwarded as `parameters` (e.g. `{"voice": "..."}`) |
+| `parameters` | `{}` | Extra `parameters` forwarded to `/api/tts/speak`. Values are coerced to strings — Voxta's field is `Dictionary<string,string>`, and a bare number is rejected with HTTP 400 |
+| `postprocess_speed` | `true` | Apply a `speed` request to the rendered audio with ffmpeg `atempo`. Chatterbox ignores the `speed` parameter entirely, so without this a speed request does nothing. Set `false` for an engine that honours `parameters.speed` itself, or it is applied twice |
 | `timeout_seconds` | `180` | Per-request timeout; Voxta cold-starts its engine on first use |
 | `tts_unload_after_seconds` | `60` | Idle window before releasing TTS after the last lease (`0` = unload at once) |
 | `stt_unload_after_seconds` | `600` | Idle window for STT when `stt_always_loaded` is false |
@@ -223,8 +224,39 @@ the client was removed rather than shipped half-working.
 Verified against a live server, not inferred from docs:
 
 - **TTS affect: works.** `synthesize(..., affect="Angry")` forwards
-  `parameters.affect`; the request returns audio. `GET /api/tts/affects` reports
-  an empty list for Chatterbox, so engines may ignore it.
+  `parameters.affect` and the audio changes. `GET
+  /api/tts/affects?culture=en-US&parameters={}` returns a real list for
+  Chatterbox — **`neutral, afraid, angry, annoyed, crying, furious, grunting,
+  moaning, soothing, thrilled, whispering`** — so the earlier note that this
+  endpoint is empty was wrong: it requires `culture` *and* `parameters` as query
+  parameters (a missing one is a 400, and a missing `serviceId` resolves to
+  `00000000-…`, which is a 500).
+- **Chatterbox's own knobs** (read from the module's Python worker, which builds
+  the request as `exaggeration, temperature, cfg_weight, top_p, top_k, min_p,
+  repetition_penalty, normalize_loudness`) are the real expressiveness controls.
+  All are strings in `parameters`, e.g. `{"exaggeration": "0.9", "cfg_weight":
+  "0.4"}`. **There is no speed or rate parameter** — see below.
+- **`speed` does nothing on Chatterbox.** Measured over three runs each on the
+  same text: `speed=1.0` → 4.45 s average, `speed=3.0` → 4.53 s. Identical within
+  sampling noise. The `postprocess_speed` setting (default on) therefore applies
+  the rate with ffmpeg `atempo` after synthesis; measured 1.20x / 1.45x / 1.83x
+  actual for requested 1.25 / 1.5 / 2.0. atempo changes tempo without shifting
+  pitch, and factors beyond 2.0 are chained (3.0 → `atempo=2.0,atempo=1.5`).
+- **Chatterbox is non-deterministic.** Two identical requests differ by up to
+  ~0.4 s and change crest factor by ~0.1. Any A/B of a "dynamics" parameter needs
+  repeats; single-render comparisons are noise, which is why an earlier
+  exaggeration sweep here looked inconclusive.
+- **`exaggeration` does change delivery but not measurably monotonically.** A
+  4-way sweep (0.2 / 0.5 / 0.8 / 1.2, same text) produced loudness ranges of
+  75/58/64/79 dB — no trend, because the engine's sampling variance is the same
+  order as the effect. It is worth setting if the *character* sounds better to
+  you, but do not expect a dial: verify by ear, and change one value at a time
+  with repeats. The same applies to `cfg_weight`.
+- **The reliable expressiveness levers**, in order of effect: `affect`
+  (`angry`, `thrilled`, `whispering`, … — measured to change both duration and
+  output bytes), paralinguistic tags in the text (`<laugh>`, `<sigh>` — +0.12 s on
+  a test line), and punctuation/line structure, which the sentence chunker honours
+  directly.
 - **TTS paralinguistic tags: work.** Text containing `<laugh>`, `<sigh>`,
   `<gasp>` etc. is rendered (Voxta maps `*laugh*` → `<laugh>` and similar).
 - **STT emotion annotations: do NOT come through.** SenseVoice has
@@ -235,6 +267,27 @@ Verified against a live server, not inferred from docs:
   the user stopped speaking inside Voxta's own chat loop). The standalone
   transcription endpoint takes a file and returns text; there is no turn
   boundary to detect.
+
+### Audio formats the transcription endpoint accepts
+
+Measured on a live 1.12 server by uploading the same 5 s clip in each container,
+all with the matching `Content-Type`:
+
+| Container | Result |
+|---|---|
+| wav (16 kHz mono PCM) | 200, transcript |
+| mp3 | 200, transcript |
+| m4a / mp4 | 200, transcript |
+| flac | 200, transcript |
+| webm | 200, transcript |
+| **ogg / opus** | **500 `{"message":"The byte stream type is not supported."}`** |
+
+OGG/Opus is what every Telegram voice note arrives as, so the plugin now detects
+it (by suffix *and* by magic bytes — `OggS` / `OpusHead`, since a `.wav` name can
+hide OGG content) and transcodes to 16 kHz mono WAV with ffmpeg before upload.
+Everything else is passed through untouched. ffmpeg comes from the host's own
+resolver (`tools/transcription_audio._find_ffmpeg_binary`) with `PATH` as the
+fallback.
 
 So: emotion *out* of TTS is available; emotion *in* from STT and turn detection
 are not, on this API surface. Both of the latter live in Voxta's **chat pipeline**:
@@ -294,7 +347,7 @@ Voxta server is needed. It covers the things that broke here and would break aga
 silently:
 
 ```bash
-python -m pytest tests/ -q          # 23 passed
+python -m pytest tests/ -q          # 34 passed
 ```
 
 - WAV placeholder-size repair (including the odd-length body and honest-file
@@ -303,6 +356,10 @@ python -m pytest tests/ -q          # 23 passed
   positive idle window.
 - A successful `synthesize()` / `transcribe()` marks the engine warm, and a
   `warm()` on an engine that just spoke does not re-synthesise.
+- OGG/Opus is transcoded before upload while wav/mp3/m4a/flac/webm pass through
+  untouched, and OGG content is detected despite a misleading suffix.
+- `speed` reaches Voxta as a string, and `postprocess_speed` gates the atempo
+  stage; the atempo chain stays inside ffmpeg's 0.5-2.0 per-stage limit.
 - The dashboard route rejects a stale file and a dead `agent_pid`, and serves a
   fresh one.
 - `plugin.yaml` and `dashboard/manifest.json` versions match.

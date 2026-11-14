@@ -258,6 +258,172 @@ def test_transcribe_marks_stt_warm(tmp_path):
     assert state.stt_state == "warm"
 
 
+# -------------------------------------------- STT upload format negotiation
+
+
+def test_ogg_is_transcoded_before_upload(tmp_path, monkeypatch):
+    """Voxta answers HTTP 500 "The byte stream type is not supported" for ogg/opus,
+    which is what every Telegram voice message arrives as. Regression guard."""
+    ogg = tmp_path / "voice.ogg"
+    ogg.write_bytes(b"OggS" + b"\x00" * 200)
+
+    sent = {}
+
+    state = make_state()
+    stt = vv.VoxtaSTT(state.client, state=state)
+    monkeypatch.setattr(vv, "_transcode_to_wav", lambda raw: b"RIFF-transcoded")
+    monkeypatch.setattr(state.client, "transcribe",
+                        lambda audio, fn, ct, timeout=None: sent.update(
+                            audio=audio, filename=fn, content_type=ct) or "hi")
+
+    env = stt.transcribe(str(ogg))
+
+    assert env["success"] is True
+    assert sent["content_type"] == "audio/wav"
+    assert sent["filename"].endswith(".wav"), sent["filename"]
+    assert sent["audio"] == b"RIFF-transcoded"
+
+
+def test_ogg_content_is_detected_even_with_a_misleading_suffix(tmp_path):
+    """A .wav suffix on OGG bytes would otherwise be passed straight through."""
+    lying = tmp_path / "actually_ogg.wav"
+    lying.write_bytes(b"OggS" + b"\x00" * 100)
+    assert vv._looks_like_ogg(lying.read_bytes()) is True
+
+
+def test_formats_voxta_accepts_are_passed_through_untouched(tmp_path, monkeypatch):
+    for suffix, expected in ((".mp3", "audio/mpeg"), (".m4a", "audio/mp4"),
+                             (".flac", "audio/flac"), (".webm", "audio/webm"),
+                             (".wav", "audio/wav")):
+        p = tmp_path / f"clip{suffix}"
+        p.write_bytes(b"ID3" + b"\x00" * 64)
+        audio, name, ctype = vv._prepare_stt_upload(p)
+        assert audio == p.read_bytes(), suffix
+        assert name == p.name
+        assert ctype == expected, suffix
+
+
+def test_raw_opus_header_is_detected():
+    assert vv._looks_like_ogg(b"OpusHead" + b"\x00" * 20) is True
+    assert vv._looks_like_ogg(b"RIFF\x00\x00\x00\x00WAVE") is False
+
+
+# --------------------------------------------------- parameter type correctness
+
+
+def test_speed_is_sent_as_a_string(tmp_path):
+    """Voxta's `parameters` is Dictionary<string,string>; a bare number is a 400."""
+    seen = {}
+
+    class Capturing:
+        base_url = "http://x"
+
+        def services(self):
+            return {"tts": "svc"}
+
+        def speak(self, text, service_id, culture, parameters, *, timeout=None):
+            seen.update(parameters)
+            return _wav_with_placeholder_sizes()
+
+    state = make_state(Capturing())
+    tts = vv.VoxtaTTS(state.client, state=state)
+    tts.synthesize("hello", str(tmp_path / "a.mp3"), speed=1.25)
+
+    assert seen["speed"] == "1.25"
+    assert isinstance(seen["speed"], str)
+
+
+def test_configured_parameters_are_coerced_to_strings(tmp_path):
+    seen = {}
+
+    class Capturing:
+        base_url = "http://x"
+
+        def services(self):
+            return {"tts": "svc"}
+
+        def speak(self, text, service_id, culture, parameters, *, timeout=None):
+            seen.update(parameters)
+            return _wav_with_placeholder_sizes()
+
+    state = make_state(Capturing())
+    tts = vv.VoxtaTTS(state.client, state=state,
+                      parameters={"exaggeration": 0.8, "cfg_weight": 0.4, "voice": "x"})
+    tts.synthesize("hello", str(tmp_path / "a.mp3"))
+
+    assert seen == {"exaggeration": "0.8", "cfg_weight": "0.4", "voice": "x"}
+    assert all(isinstance(v, str) for v in seen.values())
+
+
+# ------------------------------------------------------------- speed handling
+
+
+def test_atempo_chain_respects_the_05_to_2_limit():
+    assert vv._atempo_filter(1.0) == ""
+    assert vv._atempo_filter(1.25) == "atempo=1.25"
+    # atempo caps at 2.0 per stage, so 3x has to be chained.
+    assert vv._atempo_filter(3.0) == "atempo=2.0,atempo=1.5"
+    assert vv._atempo_filter(0.25) == "atempo=0.5,atempo=0.5"
+
+
+def test_atempo_chain_is_clamped_to_a_sane_range():
+    assert vv._atempo_filter(99) != ""
+    assert vv._atempo_filter(0.001) != ""
+
+
+def test_speed_is_postprocessed_because_chatterbox_ignores_it(tmp_path):
+    """Chatterbox's kernel has no rate parameter; speed must be applied to the audio."""
+    audio = _wav_with_placeholder_sizes()
+
+    class Fixed:
+        base_url = "http://x"
+
+        def services(self):
+            return {"tts": "svc"}
+
+        def speak(self, *a, **k):
+            return audio
+
+    calls = {}
+    state = make_state(Fixed())
+    tts = vv.VoxtaTTS(state.client, state=state)
+    orig = vv._apply_speed
+    vv._apply_speed = lambda wav, f: calls.update(factor=f) or wav
+    try:
+        tts.synthesize("hello", str(tmp_path / "a.mp3"), speed=1.5)
+    finally:
+        vv._apply_speed = orig
+    assert calls.get("factor") == 1.5
+
+
+def test_postprocess_speed_can_be_disabled(tmp_path):
+    audio = _wav_with_placeholder_sizes()
+
+    class Fixed:
+        base_url = "http://x"
+
+        def services(self):
+            return {"tts": "svc"}
+
+        def speak(self, *a, **k):
+            return audio
+
+    touched = []
+    state = make_state(Fixed())
+    tts = vv.VoxtaTTS(state.client, state=state, postprocess_speed=False)
+    orig = vv._apply_speed
+    vv._apply_speed = lambda wav, f: touched.append(f) or wav
+    try:
+        tts.synthesize("hello", str(tmp_path / "a.mp3"), speed=2.0)
+    finally:
+        vv._apply_speed = orig
+    assert touched == [], "postprocess_speed=False must not touch the audio"
+
+
+def test_speed_of_one_skips_the_filter_entirely():
+    assert vv._atempo_filter(1.0) == ""
+
+
 def test_transcribe_failure_does_not_claim_residency(tmp_path):
     audio = tmp_path / "a.wav"
     audio.write_bytes(b"x")

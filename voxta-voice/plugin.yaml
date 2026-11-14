@@ -1,5 +1,5 @@
 name: voxta-voice
-version: 2.0.0
+version: 2.1.0
 description: "Use a running Voxta server as Hermes's TTS and STT engine — Voxta's own voices (Chatterbox, Kitten, OmniVoice, …) and its emotion-aware speech recognition, over Voxta's HTTP API."
 license: "MIT"
 platforms: ["windows", "linux", "macos"]

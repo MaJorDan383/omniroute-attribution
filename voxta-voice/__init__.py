@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import queue
+import shutil
 import struct
 import threading
 import time
@@ -42,6 +43,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "http://127.0.0.1:5384"
 DEFAULT_CULTURE = "en-US"
 _DISCOVERY_TTL_SECONDS = 300.0
+# Whether the plugin applies `speed` itself via ffmpeg atempo. Chatterbox/Turbo —
+# the engine this plugin was built against — ignores `parameters.speed` entirely
+# (measured: speed=3.0 and speed=1.0 give the same duration), so without this a
+# speed request silently does nothing. Engines that DO honour the key natively
+# (Azure, Windows Speech) would be sped up twice, hence a setting rather than a
+# guess: Voxta's configuration exposes only an opaque service GUID, so the plugin
+# has no way to tell which engine is behind it.
+_DEFAULT_POSTPROCESS_SPEED = True
 
 # --------------------------------------------------------------------------- HTTP
 
@@ -684,12 +693,14 @@ class VoxtaTTS(TTSProvider):
 
     def __init__(self, client: VoxtaClient, *, service_id: str = "",
                  culture: str = DEFAULT_CULTURE, parameters: dict[str, Any] | None = None,
-                 state: "EngineState | None" = None):
+                 state: "EngineState | None" = None,
+                 postprocess_speed: bool = _DEFAULT_POSTPROCESS_SPEED):
         self._client = client
         self._service_id = service_id
         self._culture = culture
         self._parameters = dict(parameters or {})
         self._state = state
+        self._postprocess_speed = postprocess_speed
 
     def warm(self) -> None:
         """Lease taken by a speech surface — bring Voxta's engine up.
@@ -728,7 +739,8 @@ class VoxtaTTS(TTSProvider):
                 "server's default configuration. Set plugins.entries.voxta-voice."
                 "settings.tts_service_id."
             )
-        self._client.speak(text or ".", service_id, self._culture, dict(self._parameters),
+        self._client.speak(text or ".", service_id, self._culture,
+                           {k: str(v) for k, v in self._parameters.items()},
                            timeout=self._state.load_timeout if self._state else None)
 
     def release(self) -> None:
@@ -777,11 +789,15 @@ class VoxtaTTS(TTSProvider):
                 "server's default configuration. Set plugins.entries.voxta-voice."
                 "settings.tts_service_id."
             )
-        parameters = dict(self._parameters)
+        parameters = {k: str(v) for k, v in self._parameters.items()}
         if voice:
-            parameters["voice"] = voice
+            parameters["voice"] = str(voice)
         if speed is not None:
-            parameters.setdefault("speed", speed)
+            # Voxta's `parameters` is a Dictionary<string,string>; a JSON number
+            # is rejected with HTTP 400 "The JSON value could not be converted to
+            # System.String". Engines that declare a speed knob read it; the rest
+            # ignore the key, and the atempo path below covers them.
+            parameters.setdefault("speed", f"{float(speed):g}")
         # Voxta TTS accepts a per-request voice affect ("Angry", "Sad", …); it is
         # silently ignored by engines that declare none (see /api/tts/affects).
         affect = extra.get("affect")
@@ -793,6 +809,12 @@ class VoxtaTTS(TTSProvider):
                                    timeout=self._state.load_timeout if self._state else None)
         if not audio:
             raise RuntimeError("Voxta returned no audio for the request")
+        # Chatterbox ignores `parameters.speed` outright (measured: 3.0 and 1.0
+        # give the same duration), so rate has to be applied to the rendered
+        # audio. Opt out with `postprocess_speed: false` on an engine that
+        # already honours the key, or it would be sped up twice.
+        if speed is not None and float(speed) != 1.0 and self._postprocess_speed:
+            audio = _apply_speed(audio, float(speed))
         # Voxta's /api/tts/speak always answers WAV, so the extension must follow
         # the bytes rather than the caller's `format` hint — returning a .mp3
         # path that holds WAV data broke players that trust the suffix.
@@ -807,7 +829,141 @@ class VoxtaTTS(TTSProvider):
             self._state.mark_warm("tts")
         return str(out)
 
+
+def _atempo_filter(factor: float) -> str:
+    """ffmpeg ``atempo`` chain for *factor*, which may exceed atempo's 0.5-2.0 range.
+
+    atempo only accepts 0.5-2.0 per instance, so a 3x request becomes 1.5*2.0.
+    Tempo (not resampling) is what keeps the pitch natural while changing rate.
+    """
+    factor = max(0.25, min(4.0, float(factor)))
+    if abs(factor - 1.0) < 1e-3:
+        return ""
+    parts = []
+    while factor > 2.0:
+        parts.append("atempo=2.0")
+        factor /= 2.0
+    while factor < 0.5:
+        parts.append("atempo=0.5")
+        factor /= 0.5
+    parts.append(f"atempo={factor:.6g}")
+    return ",".join(parts)
+
+
+def _apply_speed(wav: bytes, factor: float) -> bytes:
+    """Re-render *wav* at *factor* speed via ffmpeg. Returns the input on failure.
+
+    Chatterbox has no rate control at all (its kernel takes exaggeration,
+    temperature, cfg_weight, top_p, top_k, min_p, repetition_penalty and
+    normalize_loudness — measured: speed=3.0 produced the same duration as
+    speed=1.0), so a speed request has to happen after synthesis. Other engines
+    may honour ``parameters.speed`` themselves; applying it again here would
+    double the effect, so callers pass ``already_applied`` for those.
+    """
+    filt = _atempo_filter(factor)
+    if not filt:
+        return wav
+    import subprocess
+    import tempfile
+
+    ffmpeg = _ffmpeg_for_stt()
+    if not ffmpeg:
+        logger.debug("voxta-voice: no ffmpeg; ignoring speed=%s", factor)
+        return wav
+    with tempfile.TemporaryDirectory(prefix="voxta-speed-") as tmp:
+        src, dst = Path(tmp) / "in.wav", Path(tmp) / "out.wav"
+        src.write_bytes(wav)
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
+             "-filter:a", filt, "-c:a", "pcm_s16le", str(dst)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+        )
+        if proc.returncode != 0 or not dst.exists():
+            logger.warning("voxta-voice: atempo failed for speed=%s: %s", factor,
+                           (proc.stderr or b"").decode("utf-8", "replace")[:200])
+            return wav
+        return dst.read_bytes()
+
+
 # ----------------------------------------------------------------- STT provider
+
+
+# Voxta's /api/transcription decodes with NAudio plus its own container sniffing
+# and answers HTTP 500 `{"message":"The byte stream type is not supported."}` for
+# anything it cannot open. Measured against a live 1.12 server with a real
+# Telegram voice note: wav, mp3, m4a, flac and webm all transcribe; **ogg/opus
+# does not** — which is exactly the format every Telegram voice message arrives
+# in, so the default path used to fail on the most common input.
+_STT_PASSTHROUGH_SUFFIXES = frozenset({".wav", ".mp3", ".m4a", ".flac", ".webm", ".aac", ".wma"})
+_STT_TRANSCODE_SUFFIXES = frozenset({".ogg", ".opus", ".oga", ".weba", ".caf", ".amr", ".3gp", ".mp4", ".mkv"})
+
+
+def _ffmpeg_for_stt() -> Optional[str]:
+    """Path to an ffmpeg binary, or None.
+
+    Prefers the host's own resolver (it knows about Hermes's bundled ffmpeg), then
+    PATH. ``shutil.which`` alone is not enough: a bare ``hermes`` on a machine with
+    no system ffmpeg still has one under ``$HERMES_HOME/tools``.
+    """
+    try:
+        from tools.transcription_audio import _find_ffmpeg_binary  # type: ignore
+        found = _find_ffmpeg_binary()
+        if found:
+            return str(found)
+    except Exception:  # noqa: BLE001 - helper absent or moved on some builds
+        pass
+    return shutil.which("ffmpeg")
+
+
+def _transcode_to_wav(raw: bytes) -> bytes:
+    """Decode *raw* to 16 kHz mono PCM WAV via ffmpeg. Raises on failure."""
+    import subprocess
+    import tempfile
+
+    ffmpeg = _ffmpeg_for_stt()
+    if not ffmpeg:
+        raise RuntimeError(
+            "ffmpeg is required to convert this audio for Voxta's transcription "
+            "endpoint (it cannot read ogg/opus)"
+        )
+    with tempfile.TemporaryDirectory(prefix="voxta-stt-") as tmp:
+        src = Path(tmp) / "in.audio"
+        dst = Path(tmp) / "out.wav"
+        src.write_bytes(raw)
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
+             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(dst)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+        )
+        if proc.returncode != 0 or not dst.exists():
+            detail = (proc.stderr or b"").decode("utf-8", "replace").strip()[:200]
+            raise RuntimeError(f"ffmpeg could not decode this audio: {detail}")
+        return dst.read_bytes()
+
+
+def _looks_like_ogg(raw: bytes) -> bool:
+    """True for OGG/Opus/'OggS' streams and raw Opus ('OpusHead') payloads."""
+    return raw[:4] == b"OggS" or raw[:8] == b"OpusHead"
+
+
+def _prepare_stt_upload(path: Path) -> tuple[bytes, str, str]:
+    """``(bytes, filename, content_type)`` Voxta's transcription endpoint accepts.
+
+    Suffix drives the normal case; the magic bytes override the suffix, because a
+    ``.ogg`` recording is not always OGG and an extension-less temp file is common.
+    """
+    raw = path.read_bytes()
+    suffix = path.suffix.lower()
+    needs_transcode = _looks_like_ogg(raw) or (
+        suffix in _STT_TRANSCODE_SUFFIXES and suffix not in _STT_PASSTHROUGH_SUFFIXES)
+    if needs_transcode:
+        return _transcode_to_wav(raw), f"{path.stem or 'audio'}.wav", "audio/wav"
+    content_type = {
+        ".wav": "audio/wav", ".mp3": "audio/mpeg", ".ogg": "audio/ogg",
+        ".opus": "audio/ogg", ".m4a": "audio/mp4", ".flac": "audio/flac",
+        ".webm": "audio/webm", ".aac": "audio/aac",
+    }.get(suffix, "application/octet-stream")
+    return raw, path.name, content_type
 
 
 class VoxtaSTT(TranscriptionProvider):
@@ -866,13 +1022,8 @@ class VoxtaSTT(TranscriptionProvider):
                    language: Optional[str] = None, **extra: Any) -> dict[str, Any]:
         try:
             path = Path(file_path)
-            audio = path.read_bytes()
-            content_type = {
-                ".wav": "audio/wav", ".mp3": "audio/mpeg", ".ogg": "audio/ogg",
-                ".opus": "audio/ogg", ".m4a": "audio/mp4", ".flac": "audio/flac",
-                ".webm": "audio/webm",
-            }.get(path.suffix.lower(), "application/octet-stream")
-            text = self._client.transcribe(audio, path.name, content_type)
+            audio, filename, content_type = _prepare_stt_upload(path)
+            text = self._client.transcribe(audio, filename, content_type)
             if self._state is not None:
                 # The recognizer answered: it is resident. This is the only
                 # residency evidence STT ever produces (see mark_warm).
@@ -1001,6 +1152,7 @@ def register(ctx) -> None:  # noqa: ANN001 - host-provided plugin context
         culture=str(_setting(ctx, "culture", DEFAULT_CULTURE) or DEFAULT_CULTURE),
         parameters=parameters if isinstance(parameters, dict) else None,
         state=state,
+        postprocess_speed=_bool_setting(ctx, "postprocess_speed", _DEFAULT_POSTPROCESS_SPEED),
     )
     stt = VoxtaSTT(client, state=state)
 
