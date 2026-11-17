@@ -1,11 +1,10 @@
 # Hermes plugins (private mirror)
 
-A private snapshot of two plugin sets built for my own Hermes install. Both are
-plugin-only — neither patches Hermes itself.
+A private snapshot of the plugin sets built for my own Hermes install. All are
+plugin-only — none patch Hermes itself.
 
 | Path | Kind | What it does |
 |---|---|---|
-| [`voxta-voice/`](voxta-voice/) | general plugin | Uses a running [Voxta](https://voxta.ai) server as Hermes' TTS/STT engine — Voxta's own voices (Chatterbox, Kitten, OmniVoice, …) and its emotion-aware speech recognition, over Voxta's HTTP API. |
 | [`model-providers/omniroute-vendors/`](model-providers/omniroute-vendors/) | `model-provider` | Exposes [OmniRoute](https://github.com/mobidian/omniroute)'s upstream vendors as individual Hermes model-picker rows instead of one flat 2,000-model row. |
 | [`omniroute-attribution/`](omniroute-attribution/) | general plugin | Appends the resolved model + provider to the end of replies OmniRoute served via an `auto/*` combo. |
 
@@ -15,11 +14,9 @@ Copy into `$HERMES_HOME/plugins/`, then restart Hermes.
 
 ```bash
 # Windows: $HERMES_HOME is usually %LOCALAPPDATA%\hermes
-cp -r voxta-voice "$HERMES_HOME/plugins/"
 cp -r model-providers/omniroute-vendors "$HERMES_HOME/plugins/model-providers/"
 cp -r omniroute-attribution "$HERMES_HOME/plugins/"
 
-hermes plugins enable voxta-voice
 hermes plugins enable omniroute-attribution
 ```
 
@@ -74,14 +71,10 @@ And a combo reply ends with the route it actually took:
 |---|---|---|---|
 | `HERMES_CUSTOM_OM_API_KEY` | OmniRoute plugins | Bearer token (also `OMNIROUTE_API_KEY`, `OM_API_KEY`) | none |
 | `OMNIROUTE_BASE_URL` | OmniRoute plugins | Router base URL (also `HERMES_CUSTOM_OM_BASE_URL`) | `http://localhost:20128/v1` |
-| `VOXTA_API_KEY` | voxta-voice | Voxta API key | none |
 
-No credentials are stored in this repo. `voxta-voice/README.md` covers the Voxta
-server setup (ports `5384` HTTP / `5385` audio, session-scoped audio socket).
+No credentials are stored in this repo.
 
 ## Notes
 
-- `voxta-voice/scripts/*.cmd` are Windows helpers that start/restart a local Voxta
-  server. They resolve paths from `%LOCALAPPDATA%`, never an absolute user path.
 - These are personal installs, not published packages. Expect hard-won plugin
   behavior over generic-library polish.
