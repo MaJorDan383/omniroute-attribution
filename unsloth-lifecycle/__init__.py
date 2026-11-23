@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 3
+MODULE_VERSION = 4
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -198,8 +198,17 @@ def _live_model_ids(base_url: str, key: str, timeout: float) -> list[str] | None
 
 
 def _studio_home() -> Path | None:
-    """Locate the Unsloth Studio install (``$STUDIO_HOME`` or ``~/.unsloth/studio``)."""
+    """Locate the Unsloth Studio install (``$STUDIO_HOME`` or ``~/.unsloth/studio``).
+
+    Also honours the plugin's ``studio_home`` setting, for a non-default install path.
+    """
+    settings_home = ""
+    try:
+        settings_home = str(_settings().get("studio_home") or "").strip()
+    except Exception:  # health: allow BLE001
+        settings_home = ""
     for cand in (
+        settings_home,
         os.environ.get("UNSLOTH_STUDIO_HOME"),
         os.environ.get("STUDIO_HOME"),
         str(Path.home() / ".unsloth" / "studio"),
@@ -464,34 +473,41 @@ def _sync_models(base_url: str, key: str, provider: str) -> int:
             return 0
 
         ordered = list(dict.fromkeys(live))
-        # Preserve any declared id the server did not list (a model currently unloading,
-        # or one the user pinned by hand) — dropping it would silently un-choose a user's
-        # selection. Only additions are guaranteed; removals are left to a live probe.
-        for existing in _declared_ids(cfg, provider):
-            if existing not in ordered:
-                ordered.append(existing)
+        declared = _declared_ids(cfg, provider)
 
         existing_models = prov.get("models")
         # ``models:`` may be a dict (id -> metadata), a list, or a comma string. Reading it
         # with ``list()`` is only correct for the dict case — on a string it yields
         # individual CHARACTERS, which would then be reported as model ids. Normalise
         # through ``_declared_ids``, the one reader that understands all three shapes.
-        before = _declared_ids(cfg, provider)
+        before = declared
         # Per-model metadata the user (or Hermes) attached must survive the rewrite: only
         # the id SET is the plugin's business, never the values under each id.
         metadata = existing_models if isinstance(existing_models, dict) else {}
-        # Compare as SETS, not lists: a live catalog's ordering is not stable across
-        # restarts, so an order-sensitive compare rewrites config.yaml on every turn even
-        # when nothing was added. The declared order is preserved from the existing
-        # mapping below, so run-to-run churn is zero.
-        if set(before) == set(ordered) and prov.get("models_discovered") is True:
-            return 0  # already in sync: never churn config.yaml
 
-        # Keep the user's existing order for ids that survive, then append new arrivals;
-        # this makes the written mapping stable instead of following catalog order.
-        stable = [mid for mid in before if mid in set(ordered)]
-        stable += [mid for mid in ordered if mid not in set(before)]
-        ordered = stable
+        # A declared id the server no longer lists is a model that was deleted (its GGUF is
+        # gone), and leaving it makes the picker offer an id that 404s. Keep only a declared
+        # id that is the provider's SELECTED default, so a deliberately pinned-but-currently-
+        # unloadable model is never yanked out from under the user's saved choice.
+        selected = str(prov.get("model") or "").strip()
+        stale = [mid for mid in declared if mid not in ordered and mid != selected]
+        for mid in stale:
+            logger.info("unsloth-lifecycle: dropping %r — no longer served by Unsloth", mid)
+
+        # Order: keep the existing order for survivors, then append new arrivals.
+        survivors = [mid for mid in declared if mid in set(ordered)]
+        ordered = survivors + [mid for mid in ordered if mid not in set(declared)]
+        # Re-add the selected default: it is deliberately excluded from ``stale`` above but
+        # the rebuild drops anything absent from the live catalog, so without this the
+        # protection would be cosmetic and the user's saved choice would still vanish.
+        if selected and selected not in ordered:
+            ordered.append(selected)
+
+        # A no-op sync must not touch config.yaml: compare the resulting id SET plus the
+        # dropped ids, so a stale entry still triggers the write that removes it.
+        if (set(before) == set(ordered) and not stale
+                and prov.get("models_discovered") is True):
+            return 0  # already in sync: never churn config.yaml
 
         prov["models"] = {
             mid: (metadata.get(mid) if isinstance(metadata.get(mid), dict) else {})

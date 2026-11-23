@@ -61,6 +61,7 @@ All optional, under `plugins.entries.unsloth-lifecycle.settings`:
 | `key_env` | from that block | Env var holding the Studio API key |
 | `autostart` | `true` | Start the server on demand |
 | `sync_models` | `true` | Keep `models:` in sync with the served catalog |
+| `studio_home` | auto-detected | A non-default Studio install path |
 
 ## Verification
 
@@ -110,6 +111,10 @@ custom`) is the only proof the local server answered.
 - **Config shapes vary.** `models:` may be a dict (id → metadata), a list, or a
   comma string; reading it with `list()` yields individual characters on the string
   form. All three go through one reader, and per-model metadata survives the rewrite.
+- **Deleted models lingered forever.** Only *additions* were synced originally, so a
+  removed GGUF stayed in the picker as an id that 404s. Ids the server no longer
+  serves are now dropped — except the provider's selected default, which is kept so a
+  pinned-but-temporarily-unloadable model is never yanked from the saved selection.
 - **Boolean settings arrive as strings.** `hermes config set` can store `"false"`,
   which is truthy; flags are coerced through the same tolerance core uses.
 - **Config churn.** The id comparison is set-based and preserves existing order, so
