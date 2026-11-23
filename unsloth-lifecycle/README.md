@@ -110,13 +110,36 @@ custom`) is the only proof the local server answered.
   not be restarted for the full 120 s window.
 - **Config shapes vary.** `models:` may be a dict (id → metadata), a list, or a
   comma string; reading it with `list()` yields individual characters on the string
-  form. All three go through one reader, and per-model metadata survives the rewrite.
-- **Deleted models lingered forever.** Only *additions* were synced originally, so a
+  form, and an id-less dict entry produced a **blank id** that was written back into
+  config. All three go through one reader, blank ids are dropped, and per-model
+  metadata survives the rewrite.
+- **A deleted model lingered forever.** Only *additions* were synced originally, so a
   removed GGUF stayed in the picker as an id that 404s. Ids the server no longer
   serves are now dropped — except the provider's selected default, which is kept so a
   pinned-but-temporarily-unloadable model is never yanked from the saved selection.
+- **The first sync after every cold start failed.** Sync runs off the turn path but was
+  still using the 8 s turn budget, while a cold `/v1/models` measures ~43 s. It now uses
+  a 60 s background budget (`SYNC_CATALOG_TIMEOUT_S`), so the picker is correct right
+  away rather than only after something else warmed the catalog.
+- **A foreign process on the port cost 14 s per turn.** The bound-but-unhealthy wait is
+  now remembered for 60 s and cleared as soon as the endpoint answers health.
 - **Boolean settings arrive as strings.** `hermes config set` can store `"false"`,
   which is truthy; flags are coerced through the same tolerance core uses.
-- **Config churn.** The id comparison is set-based and preserves existing order, so
-  a turn does not rewrite `config.yaml` when nothing changed.
+- **Config churn.** The id comparison is set-based and preserves existing order, so a
+  turn does not rewrite `config.yaml` when nothing changed.
 - **Concurrency.** Only one start and one sync in flight per process.
+
+## Performance
+
+The hook fires before every API request, so its bookkeeping is memoized rather than
+recomputed:
+
+| Read | Before | After |
+|---|---|---|
+| settings (config parse) | ~2 ms + a second parse from `_studio_home` | ~0.07 ms |
+| API key (`~29 KB .env` re-read) | ~0.4 ms | ~0.07 ms |
+| Studio install lookup | ~7.6 ms | ~0.00 ms |
+| **whole hook, healthy + cached** | **~18 ms** | **~0.22 ms** |
+
+Each memo is keyed on the file's `(mtime, size)`, so an edit to `config.yaml` or `.env`
+invalidates it; `_studio_home` uses a 60 s TTL because a moved install is rare.

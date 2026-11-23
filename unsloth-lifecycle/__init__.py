@@ -48,19 +48,21 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 4
+MODULE_VERSION = 5
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
 DEFAULT_BASE_URL = "http://127.0.0.1:8888"
 DEFAULT_KEY_ENV = "HERMES_CUSTOM_UNSLOTH_API_KEY"
 
-# How long to wait for /api/health after spawning, and for /v1/models afterwards.
-# Budget note: pre_api_request is abandoned at plugins.hook_callback_timeout (30s by
-# default). Spawn + health + one catalog read must comfortably fit; on this host a warm
-# start answers /api/health in ~6s and a catalog read in <1s.
+# How long to wait for /api/health after spawning. Budget note: pre_api_request is
+# abandoned at plugins.hook_callback_timeout (30s by default), so spawn + health must fit
+# comfortably; measured cold start here is ~10-13s.
 HEALTH_DEADLINE_S = 14.0
-CATALOG_DEADLINE_S = 8.0
+# The catalog sync runs on a BACKGROUND thread, off the turn path, so it can afford to
+# wait for a cold server. An 8s turn-sized budget made the first sync after every cold
+# start time out (cold ``/v1/models`` measured 43s) and left the picker stale.
+SYNC_CATALOG_TIMEOUT_S = 60.0
 PROBE_TIMEOUT_S = 2.5
 
 # After a failed start, do not try again for this long (a broken install must not spawn
@@ -73,8 +75,32 @@ _START_IN_FLIGHT = False
 _SYNC_IN_FLIGHT = False
 _LOAD_SYNC_DONE = threading.Event()
 
+# Negative cache for "port is bound but nothing healthy answers". Without it a foreign
+# process squatting on the port makes EVERY turn pay HEALTH_DEADLINE_S, because nothing
+# remembers that the last wait already failed.
+_BOUND_UNHEALTHY_UNTIL = 0.0
+BOUND_UNHEALTHY_BACKOFF_S = 60.0
+
+# Memoized reads. Each of these is otherwise re-derived on every API request, and the
+# config parse alone measured ~2ms plus a second full read from _studio_home().
+_SETTINGS_CACHE: tuple[object, dict] | None = None
+_API_KEY_CACHE: dict[str, tuple[object, str]] = {}
+_STUDIO_HOME_CACHE: tuple[float, Path | None] | None = None
+STUDIO_HOME_TTL_S = 60.0
+
 
 # ─────────────────────────── settings ───────────────────────────
+
+
+def _config_sig():
+    """Cheap change signature for config.yaml, so a memo can be invalidated on edit."""
+    try:
+        from hermes_cli.config import get_config_path
+
+        st = Path(get_config_path()).stat()
+        return (st.st_mtime_ns, st.st_size)
+    except Exception:  # health: allow BLE001
+        return None
 
 
 def _settings() -> dict:
@@ -82,7 +108,23 @@ def _settings() -> dict:
 
     ``plugins.entries.<id>.settings`` is the documented home for plugin tunables, so no
     new config key is invented here.
+
+    Memoized on config.yaml's ``(mtime, size)``: this runs before every API request and
+    was a full YAML parse each time (~2 ms, plus a second parse via ``_studio_home``).
+    Returns a copy so no caller can mutate the cache.
     """
+    global _SETTINGS_CACHE
+    sig = _config_sig()
+    if sig is not None and _SETTINGS_CACHE is not None and _SETTINGS_CACHE[0] == sig:
+        return dict(_SETTINGS_CACHE[1])
+    out = _read_settings()
+    if sig is not None:
+        _SETTINGS_CACHE = (sig, out)
+    return dict(out)
+
+
+def _read_settings() -> dict:
+    """Parse the config and derive the effective settings (uncached)."""
     out = {
         "provider": DEFAULT_PROVIDER,
         "base_url": DEFAULT_BASE_URL,
@@ -135,7 +177,11 @@ def _as_bool(value: object, *, default: bool) -> bool:
 
 
 def _api_key(key_env: str) -> str:
-    """Resolve the bearer token the server expects (env first, then .env file)."""
+    """Resolve the bearer token the server expects (env first, then .env file).
+
+    Memoized on the ``.env`` ``(mtime, size)``; otherwise this re-reads a ~29 KB file on
+    every API request. A change to ``.env`` invalidates the entry.
+    """
     val = (os.environ.get(key_env) or "").strip()
     if val:
         return val
@@ -143,11 +189,23 @@ def _api_key(key_env: str) -> str:
         from hermes_constants import get_hermes_home
 
         env_path = Path(get_hermes_home()) / ".env"
+        try:
+            st = env_path.stat()
+            sig: object = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return ""
+        cached = _API_KEY_CACHE.get(key_env)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        found = ""
         if env_path.is_file():
             for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 line = line.strip()
                 if line.startswith(f"{key_env}="):
-                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+                    found = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    break
+        _API_KEY_CACHE[key_env] = (sig, found)
+        return found
     except Exception:  # health: allow BLE001
         logger.debug("unsloth-lifecycle: .env key read failed", exc_info=True)
     return ""
@@ -201,12 +259,20 @@ def _studio_home() -> Path | None:
     """Locate the Unsloth Studio install (``$STUDIO_HOME`` or ``~/.unsloth/studio``).
 
     Also honours the plugin's ``studio_home`` setting, for a non-default install path.
+    Result is cached briefly: it is only consulted on the slow start path, but each call
+    otherwise costs a full settings parse plus four ``is_dir()`` stats.
     """
+    global _STUDIO_HOME_CACHE
+    now = time.monotonic()
+    if _STUDIO_HOME_CACHE is not None and (now - _STUDIO_HOME_CACHE[0]) < STUDIO_HOME_TTL_S:
+        return _STUDIO_HOME_CACHE[1]
+
     settings_home = ""
     try:
         settings_home = str(_settings().get("studio_home") or "").strip()
     except Exception:  # health: allow BLE001
         settings_home = ""
+    found: Path | None = None
     for cand in (
         settings_home,
         os.environ.get("UNSLOTH_STUDIO_HOME"),
@@ -214,8 +280,10 @@ def _studio_home() -> Path | None:
         str(Path.home() / ".unsloth" / "studio"),
     ):
         if cand and (Path(cand) / "unsloth_studio").is_dir():
-            return Path(cand)
-    return None
+            found = Path(cand)
+            break
+    _STUDIO_HOME_CACHE = (now, found)
+    return found
 
 
 def _launcher_argv(home: Path, port: int) -> list[str] | None:
@@ -261,23 +329,41 @@ def _host_port(base_url: str, *, want_root: bool = False):
 
     One parser for every caller, so the port used for the spawn, the port probed for
     openness and the root used for ``/api/health`` can never disagree.
+
+    The root **preserves any path prefix** (``/proxy/v1`` -> ``/proxy``) and the scheme's
+    default port rather than inventing one: a reverse-proxied endpoint like
+    ``https://gw.example.com/studio/v1`` must resolve to ``https://gw.example.com/studio``,
+    not ``https://gw.example.com:8888``. ``8888`` is applied only where a port is genuinely
+    needed and none was given.
     """
     from urllib.parse import urlparse
 
-    url = (base_url or "").strip().rstrip("/")
+    raw = (base_url or "").strip()
+    if raw and "//" not in raw:
+        raw = f"http://{raw}"
+    url = raw.rstrip("/")
     for suffix in ("/v1/chat/completions", "/v1", "/api"):
         if url.lower().endswith(suffix):
             url = url[: -len(suffix)]
             break
     try:
         parsed = urlparse(url)
+        scheme = (parsed.scheme or "http").lower()
         host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 8888
+        explicit = parsed.port
+        path = (parsed.path or "").rstrip("/")
     except Exception:  # health: allow BLE001
-        host, port = "127.0.0.1", 8888
-    if want_root:
-        return host, port, f"{urlparse(url).scheme or 'http'}://{host}:{port}"
-    return host, port
+        return ("127.0.0.1", 8888, "http://127.0.0.1:8888") if want_root else ("127.0.0.1", 8888)
+
+    if not want_root:
+        # The spawn and the socket probe both need a concrete port.
+        return host, explicit or 8888
+
+    default_port = {"http": 80, "https": 443}.get(scheme, 8888)
+    port = explicit or default_port
+    host_for_url = f"[{host}]" if ":" in host else host     # IPv6 literal
+    netloc = f"{host_for_url}:{explicit}" if explicit else host_for_url
+    return host, port, f"{scheme}://{netloc}{path}"
 
 
 def _clean_env() -> dict:
@@ -364,29 +450,42 @@ def _ensure_running(base_url: str, key: str) -> bool:
     Cheap when already healthy (a single ``/api/health`` that costs milliseconds) — that
     is the common case, so the expensive path is only entered when something is wrong.
     """
-    global _LAST_FAILED_START, _START_IN_FLIGHT
+    global _LAST_FAILED_START, _START_IN_FLIGHT, _BOUND_UNHEALTHY_UNTIL
 
     if _health_ok(base_url, key, PROBE_TIMEOUT_S):
+        # Clear the negative cache: the endpoint is healthy again, so a future outage
+        # should get a full wait rather than being skipped by a stale backoff.
+        _BOUND_UNHEALTHY_UNTIL = 0.0
         return True
-
-    home = _studio_home()
-    if home is None:
-        logger.debug("unsloth-lifecycle: no Studio install found; cannot auto-start")
-        return False
 
     host, port = _host_port(base_url)
 
     # Something holds the port but is not healthy yet: wait for it to finish booting
     # instead of spawning a duplicate that would bind a fallback port (see _port_open).
+    # A recent failed wait is remembered, so a foreign process squatting on the port does
+    # not cost HEALTH_DEADLINE_S on every single turn.
     if _port_open(host, port):
-        deadline = time.monotonic() + HEALTH_DEADLINE_S
+        now = time.monotonic()
+        if now < _BOUND_UNHEALTHY_UNTIL:
+            logger.debug("unsloth-lifecycle: %s:%s was recently unhealthy; not waiting again",
+                         host, port)
+            return False
+        deadline = now + HEALTH_DEADLINE_S
         while time.monotonic() < deadline:
             if _health_ok(base_url, key, PROBE_TIMEOUT_S):
+                _BOUND_UNHEALTHY_UNTIL = 0.0
                 logger.info("unsloth-lifecycle: Unsloth Studio finished starting on %s", base_url)
                 return True
             time.sleep(0.5)
+        _BOUND_UNHEALTHY_UNTIL = time.monotonic() + BOUND_UNHEALTHY_BACKOFF_S
         logger.warning("unsloth-lifecycle: %s:%s is bound but never became healthy; not spawning "
                        "a duplicate", host, port)
+        return False
+
+    # Only needed to spawn, so it is resolved after the cheap paths above.
+    home = _studio_home()
+    if home is None:
+        logger.debug("unsloth-lifecycle: no Studio install found; cannot auto-start")
         return False
 
     with _STATE_LOCK:
@@ -433,19 +532,27 @@ def _ensure_running(base_url: str, key: str) -> bool:
 
 
 def _declared_ids(cfg: dict, provider: str) -> list[str]:
+    """Every model id the provider block declares, in any of the three supported shapes.
+
+    Empty/blank ids are dropped: a ``models:`` list of dicts can carry an entry without a
+    usable ``id``, and returning ``""`` would let a blank id be written back into
+    ``config.yaml`` as a model.
+    """
     prov = (cfg.get("providers") or {}).get(provider)
     models = (prov or {}).get("models")
+    ids: list[str] = []
     if isinstance(models, dict):
-        return [str(k) for k in models]
-    if isinstance(models, list):
-        return [m if isinstance(m, str) else str((m or {}).get("id", ""))
-                for m in models if m]
-    if isinstance(models, str) and models.strip():
-        return [part.strip() for part in models.split(",") if part.strip()]
-    return []
+        ids = [str(k) for k in models]
+    elif isinstance(models, list):
+        ids = [m if isinstance(m, str) else str((m or {}).get("id", ""))
+               for m in models if m]
+    elif isinstance(models, str) and models.strip():
+        ids = [part.strip() for part in models.split(",")]
+    return [mid.strip() for mid in ids if mid and mid.strip()]
 
 
-def _sync_models(base_url: str, key: str, provider: str) -> int:
+def _sync_models(base_url: str, key: str, provider: str,
+                 timeout: float = SYNC_CATALOG_TIMEOUT_S) -> int:
     """Mirror the served catalog into ``providers.<slug>.models``. Returns count written.
 
     Why the declaration and not discovery: a ``providers:`` row live-probes only when it
@@ -458,7 +565,7 @@ def _sync_models(base_url: str, key: str, provider: str) -> int:
     discovered catalog rather than a user-curated allowlist, so a later live probe is
     free to refresh it (``_discovered_catalog_stale``).
     """
-    live = _live_model_ids(base_url, key, CATALOG_DEADLINE_S)
+    live = _live_model_ids(base_url, key, timeout)
     if not live:
         logger.debug("unsloth-lifecycle: no catalog to sync (server down or empty)")
         return 0
@@ -503,10 +610,10 @@ def _sync_models(base_url: str, key: str, provider: str) -> int:
         if selected and selected not in ordered:
             ordered.append(selected)
 
-        # A no-op sync must not touch config.yaml: compare the resulting id SET plus the
-        # dropped ids, so a stale entry still triggers the write that removes it.
-        if (set(before) == set(ordered) and not stale
-                and prov.get("models_discovered") is True):
+        # A no-op sync must not touch config.yaml. Comparing sets is enough: ``ordered``
+        # already excludes the stale ids, so a drop shows up as an inequality here — an
+        # extra ``and not stale`` term would be dead logic.
+        if set(before) == set(ordered) and prov.get("models_discovered") is True:
             return 0  # already in sync: never churn config.yaml
 
         prov["models"] = {
@@ -589,7 +696,7 @@ def _schedule_background_sync(base_url: str, key: str, provider: str) -> None:
     def _run() -> None:
         global _SYNC_IN_FLIGHT
         try:
-            _sync_models(base_url, key, provider)
+            _sync_models(base_url, key, provider, timeout=SYNC_CATALOG_TIMEOUT_S)
         finally:
             with _STATE_LOCK:
                 _SYNC_IN_FLIGHT = False
