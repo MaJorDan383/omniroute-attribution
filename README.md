@@ -7,6 +7,7 @@ plugin-only — none patch Hermes itself.
 |---|---|---|
 | [`model-providers/omniroute-vendors/`](model-providers/omniroute-vendors/) | `model-provider` | Exposes [OmniRoute](https://github.com/mobidian/omniroute)'s upstream vendors as individual Hermes model-picker rows instead of one flat 2,000-model row. |
 | [`omniroute-attribution/`](omniroute-attribution/) | general plugin | Appends the resolved model + provider to the end of replies OmniRoute served via one of its routing combos (`auto/*`, `Hand Picked`). |
+| [`unsloth-lifecycle/`](unsloth-lifecycle/) | general plugin | Keeps every [Unsloth Studio](https://unsloth.ai) model in the picker and starts the Studio API on demand when the desktop app is closed. |
 
 ## Install
 
@@ -16,8 +17,10 @@ Copy into `$HERMES_HOME/plugins/`, then restart Hermes.
 # Windows: $HERMES_HOME is usually %LOCALAPPDATA%\hermes
 cp -r model-providers/omniroute-vendors "$HERMES_HOME/plugins/model-providers/"
 cp -r omniroute-attribution "$HERMES_HOME/plugins/"
+cp -r unsloth-lifecycle "$HERMES_HOME/plugins/"
 
 hermes plugins enable omniroute-attribution
+hermes plugins enable unsloth-lifecycle
 ```
 
 `omniroute-vendors` needs no enabling — provider discovery loads it, but a running
@@ -77,8 +80,38 @@ runs.
 |---|---|---|---|
 | `HERMES_CUSTOM_OM_API_KEY` | OmniRoute plugins | Bearer token (also `OMNIROUTE_API_KEY`, `OM_API_KEY`) | none |
 | `OMNIROUTE_BASE_URL` | OmniRoute plugins | Router base URL (also `HERMES_CUSTOM_OM_BASE_URL`) | `http://localhost:20128/v1` |
+| `HERMES_CUSTOM_UNSLOTH_API_KEY` | `unsloth-lifecycle` | Bearer token for the local Unsloth Studio API | none |
 
 No credentials are stored in this repo.
+
+## Unsloth lifecycle
+
+Unsloth Studio's server is owned by its desktop app: closing the app shuts the
+server down, and nothing restarts it. That produced two annoyances worth fixing
+separately:
+
+1. **Models vanished from the picker.** A `providers.<slug>:` row only live-probes
+   `/v1/models` when it is the *current* provider, within a 1.5–5 s budget.
+   Studio's catalog measured **~43 s cold, ~5 s warm** on this machine, so the
+   probe timed out and the picker silently showed a stale subset. The plugin
+   mirrors the real catalog into `providers.unsloth.models`.
+2. **Turns failed with a connection error.** The plugin starts
+   `studio --api-only` on demand, detached and windowless, for any request
+   targeting Unsloth — matched by provider slug *or* endpoint, so a
+   `model.provider: custom` launch pointed at `:8888` works too.
+
+Measured cold start to healthy: **~10–13 s**, comfortably inside the 30 s
+`pre_api_request` hook budget. Catalog refresh runs off the turn path because a
+cold `/v1/models` can exceed that budget. See
+[`unsloth-lifecycle/README.md`](unsloth-lifecycle/README.md) for the full design
+and the bugs it had to work around (`PYTHONPATH` leaking Hermes's venv into the
+child, `/api/health` hanging off the URL root rather than `/v1`, Studio's silent
+port-fallback producing duplicate servers, and treating an external shutdown as
+a start failure).
+
+Both states are verified, with the desktop app closed: 9 models listed while the
+server is down, and a real turn that starts it and is served from
+`http://127.0.0.1:8888/v1`.
 
 ## Notes
 

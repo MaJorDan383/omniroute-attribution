@@ -1,0 +1,117 @@
+# unsloth-lifecycle
+
+Keeps Unsloth Studio usable from Hermes when the Studio desktop app is closed.
+
+Two independent problems, two independent fixes:
+
+| Problem | Fix |
+|---|---|
+| Unsloth's models disappear from / go stale in the model picker | Mirror the server's real catalog into `providers.unsloth.models` |
+| A turn fails with `APIConnectionError` because nothing listens on :8888 | Start the Studio API headless when a turn is about to use it |
+
+## Why models vanish from the picker
+
+A `providers.<slug>:` row only live-probes its `/v1/models` when the row is the
+*current* provider (or the caller asked for a full `?refresh=1`), and the probe
+budget is 1.5–5 s. Unsloth's catalog endpoint is slow — measured on this host:
+**~43 s** the first time it is asked on a cold server, **~5 s** once warm, <1 s
+after that. The probe times out, so the picker falls back to whatever `models:`
+happens to declare. Adding a model in Studio then never shows up in Hermes.
+
+The plugin keeps that declaration in sync with the real catalog, so the picker is
+correct whether the server is up, down, cold or warm. It also sets
+`models_discovered: true`, which is the canonical marker telling Hermes this
+mapping is Hermes's own discovered catalog rather than a user-curated allowlist,
+so a later successful live probe is free to refresh it.
+
+## Why the API is not running
+
+Unsloth Studio's server is owned by its Tauri desktop app. Closing the app sends
+`POST /api/shutdown` and port 8888 goes dark. Nothing restarts it, so every
+Hermes turn fails with a connection error until you relaunch Studio by hand.
+
+The plugin starts it headless instead: `studio --api-only` via Studio's own
+managed interpreter, detached, with no console window, then waits for
+`/api/health` before letting the request go out.
+
+## How it hooks in
+
+`pre_api_request` fires once per real API call. When the request targets Unsloth
+(matched by provider slug **or** endpoint, so a `model.provider: custom` launch
+pointed at :8888 works too):
+
+1. **Synchronous:** if the port is dead, spawn the server and wait up to 14 s for
+   health. This must block — the call cannot succeed without it.
+2. **Background:** refresh the catalog on a daemon thread. Deliberately *not*
+   synchronous: `pre_api_request` is abandoned at `plugins.hook_callback_timeout`
+   (30 s default), and a cold catalog read can exceed that.
+
+A one-shot sync also runs at plugin load, but only probes — it never starts the
+server, so a plain Hermes boot does not grab VRAM for a provider you may never
+select.
+
+## Settings
+
+All optional, under `plugins.entries.unsloth-lifecycle.settings`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `provider` | `unsloth` | The `providers.<slug>` block to manage |
+| `base_url` | from that block | Studio endpoint (control routes are derived from its root) |
+| `key_env` | from that block | Env var holding the Studio API key |
+| `autostart` | `true` | Start the server on demand |
+| `sync_models` | `true` | Keep `models:` in sync with the served catalog |
+
+## Verification
+
+```bash
+# 1. models stay in the picker with the server STOPPED
+curl -s -X POST -H "Authorization: Bearer $KEY" http://127.0.0.1:8888/api/shutdown
+# ... wait ~12s, confirm :8888 is closed, then:
+curl -s -H "Authorization: Bearer $GATEWAY_KEY" \
+  "http://127.0.0.1:8642/api/model/options?refresh=1" | jq '.providers[]|select(.slug=="unsloth").models|length'
+
+# 2. a turn starts the server and still succeeds
+hermes chat -q "Reply with exactly: OK" --provider unsloth \
+  -m "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF" -Q --max-turns 2
+```
+
+**Always pass `-m` with `--provider`.** `--provider unsloth` alone does *not*
+select the configured `providers.unsloth.model`; the turn silently runs on the
+global default provider instead and looks like a pass. Confirm what actually
+served it:
+
+```sql
+select model, billing_provider, billing_base_url from sessions order by started_at desc limit 1;
+```
+
+`billing_base_url = http://127.0.0.1:8888/v1` (usually with `billing_provider =
+custom`) is the only proof the local server answered.
+
+## Gotchas this plugin already handles
+
+- **`PYTHONPATH` leak.** Hermes runs with its own venv on `PYTHONPATH`; a spawned
+  child inherits it and Studio's interpreter then imports Hermes's `pydantic_core`
+  against its own `pydantic`:
+  `ImportError: cannot import name 'ArgsKwargs' from 'pydantic_core._pydantic_core'`.
+  The spawn strips `PYTHONPATH`/`PYTHONHOME`/`VIRTUAL_ENV`/conda vars.
+- **`base_url` has a `/v1` suffix.** Control routes (`/api/health`) hang off the
+  root; naive concatenation yields `/v1/api/health`, which 404s and reads as
+  "server down" forever.
+- **Studio silently falls back to another port.** `studio --api-only` runs with
+  `abort_if_own_studio=False`, so a spawn onto an occupied port does not abort — it
+  binds 8889/8890/… that Hermes never talks to, leaving a stray server eating VRAM.
+  The plugin probes whether the port is *bound* before spawning: bound-but-unhealthy
+  means it is still starting, so wait rather than duplicate.
+- **An external shutdown is not a failed start.** The desktop app can send
+  `POST /api/shutdown` to a server the plugin started. Backoff therefore tracks
+  *failed* starts only; gating every start meant a healthy-then-killed server could
+  not be restarted for the full 120 s window.
+- **Config shapes vary.** `models:` may be a dict (id → metadata), a list, or a
+  comma string; reading it with `list()` yields individual characters on the string
+  form. All three go through one reader, and per-model metadata survives the rewrite.
+- **Boolean settings arrive as strings.** `hermes config set` can store `"false"`,
+  which is truthy; flags are coerced through the same tolerance core uses.
+- **Config churn.** The id comparison is set-based and preserves existing order, so
+  a turn does not rewrite `config.yaml` when nothing changed.
+- **Concurrency.** Only one start and one sync in flight per process.

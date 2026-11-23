@@ -1,0 +1,620 @@
+"""Keep Unsloth Studio usable from Hermes even when the Studio desktop app is closed.
+
+Two independent problems, two independent fixes:
+
+1. **Models vanish from the picker.** A ``providers.<slug>`` row only live-probes its
+   ``/v1/models`` when ``discover_models`` is on AND the row is the current provider (or
+   the caller asked for a full refresh), and the probe budget is 1.5-5s. Unsloth's
+   catalog takes ~43s cold and ~5s warm, so the probe times out and the picker falls back
+   to whatever ``models:`` happens to declare. Fix: keep that declaration in sync with
+   the server's real catalog, so the picker is correct whether the server is up, down,
+   cold or warm. ``pre_api_request`` is the sync trigger (it fires on every real call to
+   Unsloth), plus a one-shot at plugin load.
+
+2. **The API is not running.** Unsloth Studio's server is owned by its Tauri desktop app;
+   closing the app shuts the server down, and Hermes then fails with a connection error.
+   Fix: when a turn is about to talk to Unsloth and the port is dead, start the server
+   headless (``studio --api-only``) and wait for ``/api/health`` before letting the call
+   go out.
+
+Design constraints worth keeping:
+
+* ``pre_api_request`` runs bounded by ``plugins.hook_callback_timeout`` (default 30s) and
+  is *abandoned*, not blocked, when it overruns. So the start path must be fast and must
+  never be the only thing keeping the server alive: the spawn is detached (its own
+  process group, no window) and the wait is bounded well under the hook budget.
+* The server must never be started with a visible console window. Windows ``CREATE_NO_WINDOW``
+  plus a detached group; no ``Start-Process`` shell hop (that reintroduces a window and a
+  shell to quote through).
+* Model sync writes through ``save_config`` (never a hand-rolled YAML dump) and only when
+  the id set actually changed, so it cannot churn config.yaml on every turn.
+* Everything is best-effort: a plugin that breaks a turn to keep a picker tidy is worse
+  than a stale picker. Every entry point swallows its own exceptions.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+MODULE_VERSION = 3
+
+# ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
+DEFAULT_PROVIDER = "unsloth"
+DEFAULT_BASE_URL = "http://127.0.0.1:8888"
+DEFAULT_KEY_ENV = "HERMES_CUSTOM_UNSLOTH_API_KEY"
+
+# How long to wait for /api/health after spawning, and for /v1/models afterwards.
+# Budget note: pre_api_request is abandoned at plugins.hook_callback_timeout (30s by
+# default). Spawn + health + one catalog read must comfortably fit; on this host a warm
+# start answers /api/health in ~6s and a catalog read in <1s.
+HEALTH_DEADLINE_S = 14.0
+CATALOG_DEADLINE_S = 8.0
+PROBE_TIMEOUT_S = 2.5
+
+# After a failed start, do not try again for this long (a broken install must not spawn
+# a process on every single turn).
+START_BACKOFF_S = 120.0
+
+_STATE_LOCK = threading.Lock()
+_LAST_FAILED_START = 0.0
+_START_IN_FLIGHT = False
+_SYNC_IN_FLIGHT = False
+_LOAD_SYNC_DONE = threading.Event()
+
+
+# ─────────────────────────── settings ───────────────────────────
+
+
+def _settings() -> dict:
+    """Plugin settings via the canonical read, with safe defaults.
+
+    ``plugins.entries.<id>.settings`` is the documented home for plugin tunables, so no
+    new config key is invented here.
+    """
+    out = {
+        "provider": DEFAULT_PROVIDER,
+        "base_url": DEFAULT_BASE_URL,
+        "key_env": DEFAULT_KEY_ENV,
+        "autostart": True,
+        "sync_models": True,
+        "studio_home": "",
+    }
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly() or {}
+        entry = ((cfg.get("plugins") or {}).get("entries") or {}).get("unsloth-lifecycle") or {}
+        user = entry.get("settings") if isinstance(entry, dict) else None
+        if isinstance(user, dict):
+            for key in out:
+                if key in user and user[key] is not None:
+                    out[key] = user[key]
+        # A config edited by hand (or by `hermes config set`) can carry booleans as the
+        # strings "true"/"false"/"no"/"0" — exactly the shapes core's own `_discover_flag`
+        # tolerates. Coerce here: the call sites test `is not False`, so the string
+        # "false" would otherwise be truthy and quietly keep autostart on.
+        for flag in ("autostart", "sync_models"):
+            out[flag] = _as_bool(out[flag], default=True)
+        # The provider block is the source of truth for the endpoint when the plugin
+        # setting was left default: a user who repointed providers.unsloth should not
+        # have to repoint the plugin too.
+        prov = (cfg.get("providers") or {}).get(out["provider"]) or {}
+        if isinstance(prov, dict):
+            out["base_url"] = str(prov.get("base_url") or out["base_url"])
+            out["key_env"] = str(prov.get("key_env") or out["key_env"])
+    except Exception:  # health: allow BLE001 -- settings must never break a hook
+        logger.debug("unsloth-lifecycle: settings read failed; using defaults", exc_info=True)
+    return out
+
+
+def _as_bool(value: object, *, default: bool) -> bool:
+    """Tolerant boolean coercion matching Hermes's own string handling."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"false", "no", "0", "off", "disabled"}:
+            return False
+        if text in {"true", "yes", "1", "on", "enabled"}:
+            return True
+    return default
+
+
+def _api_key(key_env: str) -> str:
+    """Resolve the bearer token the server expects (env first, then .env file)."""
+    val = (os.environ.get(key_env) or "").strip()
+    if val:
+        return val
+    try:
+        from hermes_constants import get_hermes_home
+
+        env_path = Path(get_hermes_home()) / ".env"
+        if env_path.is_file():
+            for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if line.startswith(f"{key_env}="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: .env key read failed", exc_info=True)
+    return ""
+
+
+# ─────────────────────────── http helpers ───────────────────────────
+
+
+def _get(url: str, key: str, timeout: float) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, b""
+    except Exception:  # health: allow BLE001 -- refused/timeout are both "not up"
+        return 0, b""
+
+
+def _health_ok(base_url: str, key: str, timeout: float) -> bool:
+    """``/api/health`` is the Studio API's own liveness route; it needs no auth."""
+    status, _ = _get(f"{_api_root(base_url)}/api/health", key, timeout)
+    return status == 200
+
+
+def _live_model_ids(base_url: str, key: str, timeout: float) -> list[str] | None:
+    """The served catalog, or ``None`` when the server did not answer.
+
+    ``/v1/models`` is slow on a cold server (~43s measured here the first time it is
+    asked, ~5s once warm, <1s after that), so callers must pass a generous timeout and
+    then cache the result rather than re-reading per turn.
+    """
+    status, body = _get(f"{_api_root(base_url)}/v1/models", key, timeout)
+    if status != 200 or not body:
+        return None
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+        ids = [m["id"] for m in data.get("data") or [] if isinstance(m, dict) and m.get("id")]
+        return ids or None
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: catalog parse failed", exc_info=True)
+        return None
+
+
+# ─────────────────────────── server start ───────────────────────────
+
+
+def _studio_home() -> Path | None:
+    """Locate the Unsloth Studio install (``$STUDIO_HOME`` or ``~/.unsloth/studio``)."""
+    for cand in (
+        os.environ.get("UNSLOTH_STUDIO_HOME"),
+        os.environ.get("STUDIO_HOME"),
+        str(Path.home() / ".unsloth" / "studio"),
+    ):
+        if cand and (Path(cand) / "unsloth_studio").is_dir():
+            return Path(cand)
+    return None
+
+
+def _launcher_argv(home: Path, port: int) -> list[str] | None:
+    """The interpreter invocation that runs ``unsloth studio --api-only``.
+
+    Mirrors the generated ``unsloth.cmd`` launcher: run the managed interpreter and call
+    the CLI entry point directly. Avoids ``unsloth.exe`` (unsigned; Windows Application
+    Control denies it on managed machines) and avoids ``Start-Process`` (a shell hop that
+    can flash a console window).
+    """
+    py = home / "unsloth_studio" / "Scripts" / "python.exe"
+    if not py.is_file():
+        py = home / "unsloth_studio" / "Scripts" / "python"
+    if not py.is_file():
+        return None
+    bootstrap = (
+        "import sys, os; "
+        "sys.path[:1] = [x for x in sys.path[:1] "
+        "if getattr(sys.flags, 'safe_path', False) or x not in ('', os.getcwd())]; "
+        "sys.argv[0] = 'unsloth'; "
+        "from unsloth_cli import app; sys.exit(app())"
+    )
+    return [str(py), "-X", "utf8", "-c", bootstrap, "studio", "--api-only",
+            "-p", str(port), "-q"]
+
+
+def _port_of(base_url: str) -> int:
+    return _host_port(base_url)[1]
+
+
+def _api_root(base_url: str) -> str:
+    """``base_url`` minus its OpenAI path suffix: the root the control routes live under.
+
+    A provider row's ``base_url`` is the *inference* endpoint (``http://host:8888/v1``), but
+    ``/api/health`` and ``/api/shutdown`` hang off the root. Concatenating naively yields
+    ``http://host:8888/v1/api/health``, which 404s and reads as "server down" forever.
+    """
+    return _host_port(base_url, want_root=True)[2]
+
+
+def _host_port(base_url: str, *, want_root: bool = False):
+    """``(host, port)`` for a base URL — plus the root URL when *want_root*.
+
+    One parser for every caller, so the port used for the spawn, the port probed for
+    openness and the root used for ``/api/health`` can never disagree.
+    """
+    from urllib.parse import urlparse
+
+    url = (base_url or "").strip().rstrip("/")
+    for suffix in ("/v1/chat/completions", "/v1", "/api"):
+        if url.lower().endswith(suffix):
+            url = url[: -len(suffix)]
+            break
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8888
+    except Exception:  # health: allow BLE001
+        host, port = "127.0.0.1", 8888
+    if want_root:
+        return host, port, f"{urlparse(url).scheme or 'http'}://{host}:{port}"
+    return host, port
+
+
+def _clean_env() -> dict:
+    """Environment for the spawned server: the current one minus Python path leaks.
+
+    Hermes runs its own interpreter with ``PYTHONPATH`` pointing at its venv. A child
+    spawned from here inherits that, so Studio's ``python.exe`` imports Hermes's
+    ``pydantic_core`` against Studio's ``pydantic`` and dies with::
+
+        ImportError: cannot import name 'ArgsKwargs' from 'pydantic_core._pydantic_core'
+
+    Stripping the path-injection variables makes the child use its own environment.
+    """
+    return {
+        key: val
+        for key, val in os.environ.items()
+        if key.upper() not in (
+            "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONNOUSERSITE",
+            "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "PYTHONEXECUTABLE",
+        )
+    }
+
+
+def _spawn_server(home: Path, base_url: str) -> bool:
+    """Start the API headless and detached. Returns False when it could not be launched.
+
+    Detached on purpose: the plugin must not own the server's lifetime, or exiting Hermes
+    would take Unsloth down with it.
+    """
+    argv = _launcher_argv(home, _port_of(base_url))
+    if not argv:
+        logger.warning("unsloth-lifecycle: no managed interpreter under %s", home)
+        return False
+
+    popen_kwargs: dict = {
+        "cwd": str(home),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "env": _clean_env(),
+    }
+    if os.name == "nt":
+        # DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP: survives Hermes exiting, no console.
+        # CREATE_NO_WINDOW is redundant with DETACHED_PROCESS but harmless and covers the
+        # case where a caller already has a console attached.
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        subprocess.Popen(argv, **popen_kwargs)
+        logger.info("unsloth-lifecycle: started Unsloth Studio API on %s", base_url)
+        return True
+    except Exception:  # health: allow BLE001
+        logger.warning("unsloth-lifecycle: failed to start Unsloth Studio", exc_info=True)
+        return False
+
+
+def _port_open(host: str, port: int, timeout: float = 0.35) -> bool:
+    """Is *anything* listening on host:port, regardless of what it answers?
+
+    Needed to tell "nothing is there" from "something is there but not healthy yet".
+    Without this distinction a server that is mid-startup (port bound, ``/api/health``
+    not yet answering) looks dead, and ``_spawn_server`` launches a SECOND one. Studio's
+    ``--api-only`` sets ``abort_if_own_studio=False``, so that duplicate does not abort —
+    it silently binds a fallback port (8889, 8890, ...) which Hermes never talks to,
+    while the original finishes booting. The result is a stray server eating VRAM.
+    """
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _ensure_running(base_url: str, key: str) -> bool:
+    """Make sure the server answers, starting it once if nothing is listening.
+
+    Cheap when already healthy (a single ``/api/health`` that costs milliseconds) — that
+    is the common case, so the expensive path is only entered when something is wrong.
+    """
+    global _LAST_FAILED_START, _START_IN_FLIGHT
+
+    if _health_ok(base_url, key, PROBE_TIMEOUT_S):
+        return True
+
+    home = _studio_home()
+    if home is None:
+        logger.debug("unsloth-lifecycle: no Studio install found; cannot auto-start")
+        return False
+
+    host, port = _host_port(base_url)
+
+    # Something holds the port but is not healthy yet: wait for it to finish booting
+    # instead of spawning a duplicate that would bind a fallback port (see _port_open).
+    if _port_open(host, port):
+        deadline = time.monotonic() + HEALTH_DEADLINE_S
+        while time.monotonic() < deadline:
+            if _health_ok(base_url, key, PROBE_TIMEOUT_S):
+                logger.info("unsloth-lifecycle: Unsloth Studio finished starting on %s", base_url)
+                return True
+            time.sleep(0.5)
+        logger.warning("unsloth-lifecycle: %s:%s is bound but never became healthy; not spawning "
+                       "a duplicate", host, port)
+        return False
+
+    with _STATE_LOCK:
+        # Another thread is already starting it: wait for that instead of double-spawning.
+        if _START_IN_FLIGHT:
+            starting = False
+        # Backoff gates FAILED starts only. Gating every start meant a server that came up
+        # fine and was then killed externally (the Studio desktop app sends /api/shutdown)
+        # could not be restarted for the full window — the next turn just failed.
+        elif _LAST_FAILED_START and (time.monotonic() - _LAST_FAILED_START) < START_BACKOFF_S:
+            logger.debug("unsloth-lifecycle: previous start failed recently; not retrying yet")
+            return False
+        else:
+            _START_IN_FLIGHT = True
+            starting = True
+
+    if starting:
+        try:
+            if not _spawn_server(home, base_url):
+                with _STATE_LOCK:
+                    _LAST_FAILED_START = time.monotonic()
+                return False
+        finally:
+            with _STATE_LOCK:
+                _START_IN_FLIGHT = False
+
+    deadline = time.monotonic() + HEALTH_DEADLINE_S
+    while time.monotonic() < deadline:
+        if _health_ok(base_url, key, PROBE_TIMEOUT_S):
+            with _STATE_LOCK:
+                _LAST_FAILED_START = 0.0   # a success clears any earlier failure
+            logger.info("unsloth-lifecycle: Unsloth Studio is up on %s", base_url)
+            return True
+        time.sleep(0.5)
+
+    with _STATE_LOCK:
+        _LAST_FAILED_START = time.monotonic()
+    logger.warning("unsloth-lifecycle: Unsloth did not answer on %s within %ss",
+                   base_url, HEALTH_DEADLINE_S)
+    return False
+
+
+# ─────────────────────────── model sync ───────────────────────────
+
+
+def _declared_ids(cfg: dict, provider: str) -> list[str]:
+    prov = (cfg.get("providers") or {}).get(provider)
+    models = (prov or {}).get("models")
+    if isinstance(models, dict):
+        return [str(k) for k in models]
+    if isinstance(models, list):
+        return [m if isinstance(m, str) else str((m or {}).get("id", ""))
+                for m in models if m]
+    if isinstance(models, str) and models.strip():
+        return [part.strip() for part in models.split(",") if part.strip()]
+    return []
+
+
+def _sync_models(base_url: str, key: str, provider: str) -> int:
+    """Mirror the served catalog into ``providers.<slug>.models``. Returns count written.
+
+    Why the declaration and not discovery: a ``providers:`` row live-probes only when it
+    is current (or on an explicit refresh) and the budget is a few seconds, so a slow or
+    stopped server leaves the picker showing a stale subset. Keeping ``models:`` in sync
+    makes the picker right in every one of those states, and Hermes still prefers a live
+    read whenever it can get one.
+
+    ``models_discovered: true`` is the canonical marker that this mapping is Hermes's own
+    discovered catalog rather than a user-curated allowlist, so a later live probe is
+    free to refresh it (``_discovered_catalog_stale``).
+    """
+    live = _live_model_ids(base_url, key, CATALOG_DEADLINE_S)
+    if not live:
+        logger.debug("unsloth-lifecycle: no catalog to sync (server down or empty)")
+        return 0
+
+    try:
+        from hermes_cli.config import load_config, save_config
+
+        cfg = load_config()
+        prov = (cfg.get("providers") or {}).get(provider)
+        if not isinstance(prov, dict):
+            logger.debug("unsloth-lifecycle: providers.%s missing; nothing to sync", provider)
+            return 0
+
+        ordered = list(dict.fromkeys(live))
+        # Preserve any declared id the server did not list (a model currently unloading,
+        # or one the user pinned by hand) — dropping it would silently un-choose a user's
+        # selection. Only additions are guaranteed; removals are left to a live probe.
+        for existing in _declared_ids(cfg, provider):
+            if existing not in ordered:
+                ordered.append(existing)
+
+        existing_models = prov.get("models")
+        # ``models:`` may be a dict (id -> metadata), a list, or a comma string. Reading it
+        # with ``list()`` is only correct for the dict case — on a string it yields
+        # individual CHARACTERS, which would then be reported as model ids. Normalise
+        # through ``_declared_ids``, the one reader that understands all three shapes.
+        before = _declared_ids(cfg, provider)
+        # Per-model metadata the user (or Hermes) attached must survive the rewrite: only
+        # the id SET is the plugin's business, never the values under each id.
+        metadata = existing_models if isinstance(existing_models, dict) else {}
+        # Compare as SETS, not lists: a live catalog's ordering is not stable across
+        # restarts, so an order-sensitive compare rewrites config.yaml on every turn even
+        # when nothing was added. The declared order is preserved from the existing
+        # mapping below, so run-to-run churn is zero.
+        if set(before) == set(ordered) and prov.get("models_discovered") is True:
+            return 0  # already in sync: never churn config.yaml
+
+        # Keep the user's existing order for ids that survive, then append new arrivals;
+        # this makes the written mapping stable instead of following catalog order.
+        stable = [mid for mid in before if mid in set(ordered)]
+        stable += [mid for mid in ordered if mid not in set(before)]
+        ordered = stable
+
+        prov["models"] = {
+            mid: (metadata.get(mid) if isinstance(metadata.get(mid), dict) else {})
+            for mid in ordered
+        }
+        prov["models_discovered"] = True
+        cfg.setdefault("providers", {})[provider] = prov
+        save_config(cfg)
+        logger.info("unsloth-lifecycle: synced %d model(s) into providers.%s",
+                    len(ordered), provider)
+        return len(ordered)
+    except Exception:  # health: allow BLE001 -- a sync failure must never break a turn
+        logger.warning("unsloth-lifecycle: model sync failed", exc_info=True)
+        return 0
+
+
+# ─────────────────────────── hook ───────────────────────────
+
+
+def _provider_matches(provider: str | None, base_url: str | None, target: str, target_url: str) -> bool:
+    """Does this request belong to the Unsloth provider?
+
+    Match the slug, and also the endpoint — a ``model.provider: custom`` launch pointed at
+    Studio should still get the server started.
+    """
+    if (provider or "").strip().lower() == target.lower():
+        return True
+    try:
+        from urllib.parse import urlparse
+
+        a = urlparse((base_url or "").strip())
+        b = urlparse(target_url.strip())
+        return bool(a.hostname and b.hostname) and (
+            a.hostname == b.hostname and a.port == b.port)
+    except Exception:  # health: allow BLE001
+        return False
+
+
+def on_pre_api_request(**kwargs) -> None:
+    """Start Unsloth (if needed) before the call goes out; refresh the catalog in background."""
+    try:
+        settings = _settings()
+        provider = str(settings.get("provider") or DEFAULT_PROVIDER)
+        base_url = str(settings.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        if not _provider_matches(kwargs.get("provider"), kwargs.get("base_url"), provider, base_url):
+            return
+        if kwargs.get("retry_count") not in (0, None):
+            # A retry already has a warm (or known-dead) server; do not pay for the probe.
+            return
+
+        key = _api_key(str(settings.get("key_env") or DEFAULT_KEY_ENV))
+
+        if settings.get("autostart") is not False:
+            if not _ensure_running(base_url, key):
+                return  # the turn will fail with a connection error; nothing more to add
+
+        if settings.get("sync_models") is not False:
+            # OFF the turn path on purpose. A cold ``/v1/models`` measured 43s here (5s warm,
+            # <1s cached), and ``pre_api_request`` is abandoned at the hook timeout — so a
+            # synchronous sync would either delay the user's call or be killed mid-write.
+            # The picker reads config on its own schedule; the catalog can land a moment later.
+            _schedule_background_sync(base_url, key, provider)
+    except Exception:  # health: allow BLE001 -- hooks must fail open
+        logger.warning("unsloth-lifecycle: pre_api_request failed", exc_info=True)
+
+
+def _schedule_background_sync(base_url: str, key: str, provider: str) -> None:
+    """Run one catalog sync on a daemon thread, coalescing repeats.
+
+    A long turn issues several requests; without the guard each would queue its own sync
+    and they would race on config.yaml. One in flight per process is enough.
+    """
+    global _SYNC_IN_FLIGHT
+    with _STATE_LOCK:
+        if _SYNC_IN_FLIGHT:
+            return
+        _SYNC_IN_FLIGHT = True
+
+    def _run() -> None:
+        global _SYNC_IN_FLIGHT
+        try:
+            _sync_models(base_url, key, provider)
+        finally:
+            with _STATE_LOCK:
+                _SYNC_IN_FLIGHT = False
+
+    try:
+        threading.Thread(target=_run, name="unsloth-lifecycle-sync", daemon=True).start()
+    except Exception:  # health: allow BLE001
+        with _STATE_LOCK:
+            _SYNC_IN_FLIGHT = False
+        logger.debug("unsloth-lifecycle: could not schedule sync", exc_info=True)
+
+
+def _background_initial_sync() -> None:
+    """One-shot sync at plugin load, off the load path.
+
+    Provider discovery runs early in startup; blocking there for a catalog read would
+    delay every launch. This runs on a daemon thread and is fully best-effort.
+    """
+    if _LOAD_SYNC_DONE.is_set():
+        return
+    _LOAD_SYNC_DONE.set()
+    try:
+        settings = _settings()
+        if settings.get("sync_models") is False:
+            return
+        base_url = str(settings.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        key = _api_key(str(settings.get("key_env") or DEFAULT_KEY_ENV))
+        # Load-time: do NOT start the server (that is what the hook is for — starting on a
+        # plain Hermes boot would grab VRAM for a provider the user may never select).
+        if _health_ok(base_url, key, PROBE_TIMEOUT_S):
+            _schedule_background_sync(base_url, key, str(settings.get("provider") or DEFAULT_PROVIDER))
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: initial sync failed", exc_info=True)
+
+
+def register(ctx) -> None:
+    """Register the hook and kick the one-shot catalog sync."""
+    ctx.register_hook("pre_api_request", on_pre_api_request)
+    try:
+        threading.Thread(target=_background_initial_sync, name="unsloth-lifecycle-sync",
+                         daemon=True).start()
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: could not start initial sync thread", exc_info=True)
+    logger.info("unsloth-lifecycle registered (v%s, py%s)", MODULE_VERSION, sys.version.split()[0])
