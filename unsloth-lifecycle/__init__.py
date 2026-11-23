@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 5
+MODULE_VERSION = 6
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -387,11 +387,44 @@ def _clean_env() -> dict:
     }
 
 
-def _spawn_server(home: Path, base_url: str) -> bool:
-    """Start the API headless and detached. Returns False when it could not be launched.
+def _hidden_popen_kwargs() -> dict:
+    """Windows flags that keep a spawned server from ever showing a console window.
 
-    Detached on purpose: the plugin must not own the server's lifetime, or exiting Hermes
-    would take Unsloth down with it.
+    The combination matters. ``DETACHED_PROCESS`` gives the child *no console at all*, and
+    Windows then **ignores** ``CREATE_NO_WINDOW`` — so the first grandchild that wants a
+    console (llama-server, or any Studio subprocess that forgets the flag) allocates a new,
+    visible one. That is the pop-up cmd window.
+
+    ``CREATE_NO_WINDOW`` alone gives the child an *invisible* console that grandchildren
+    inherit, so nothing ever pops up. ``STARTUPINFO``/``SW_HIDE`` mirrors what Unsloth
+    Studio's own ``windows_hidden_subprocess_kwargs()`` does for llama-server.
+
+    Detaching was never what kept the server alive: on Windows a child survives its
+    parent's exit regardless (verified both ways), and ``CREATE_NEW_PROCESS_GROUP`` is
+    still set so the server is not tied to a console control event.
+    """
+    if os.name != "nt":
+        return {"start_new_session": True}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    kwargs: dict = {"creationflags": flags}
+    startupinfo_factory = getattr(subprocess, "STARTUPINFO", None)
+    startf_use_showwindow = getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+    if startupinfo_factory is not None:
+        info = startupinfo_factory()
+        info.dwFlags |= startf_use_showwindow
+        info.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kwargs["startupinfo"] = info
+    return kwargs
+
+
+def _spawn_server(home: Path, base_url: str) -> bool:
+    """Start the API headless and windowless. Returns False when it could not be launched.
+
+    The plugin must not own the server's lifetime, so exiting Hermes leaves it running —
+    which on Windows needs no special flag, since a child outlives its parent by default.
+    What it *does* need is `_hidden_popen_kwargs()`: see there for why detaching would
+    reintroduce the console pop-up.
     """
     argv = _launcher_argv(home, _port_of(base_url))
     if not argv:
@@ -405,18 +438,8 @@ def _spawn_server(home: Path, base_url: str) -> bool:
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
         "env": _clean_env(),
+        **_hidden_popen_kwargs(),
     }
-    if os.name == "nt":
-        # DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP: survives Hermes exiting, no console.
-        # CREATE_NO_WINDOW is redundant with DETACHED_PROCESS but harmless and covers the
-        # case where a caller already has a console attached.
-        popen_kwargs["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        )
-    else:
-        popen_kwargs["start_new_session"] = True
 
     try:
         subprocess.Popen(argv, **popen_kwargs)

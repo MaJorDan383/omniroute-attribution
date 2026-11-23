@@ -123,6 +123,15 @@ custom`) is the only proof the local server answered.
   away rather than only after something else warmed the catalog.
 - **A foreign process on the port cost 14 s per turn.** The bound-but-unhealthy wait is
   now remembered for 60 s and cleared as soon as the endpoint answers health.
+- **A visible cmd window popped up on every start.** The spawn used
+  `DETACHED_PROCESS | CREATE_NO_WINDOW`, and Windows **ignores `CREATE_NO_WINDOW` when
+  `DETACHED_PROCESS` is set** — the child gets *no* console, so the first grandchild that
+  wants one (llama-server, or any Studio subprocess) allocates a new **visible** window.
+  Reproduced: same launcher, old flags → a window titled with the python.exe path; new
+  flags → nothing. Fixed by dropping `DETACHED_PROCESS` and keeping `CREATE_NO_WINDOW`
+  (an invisible console that grandchildren inherit) plus `STARTUPINFO`/`SW_HIDE`, matching
+  what Studio's own `windows_hidden_subprocess_kwargs()` does. Detaching was never what
+  kept the server alive — a Windows child outlives its parent either way (verified both).
 - **Boolean settings arrive as strings.** `hermes config set` can store `"false"`,
   which is truthy; flags are coerced through the same tolerance core uses.
 - **Config churn.** The id comparison is set-based and preserves existing order, so a
