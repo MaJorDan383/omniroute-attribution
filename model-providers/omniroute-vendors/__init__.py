@@ -28,13 +28,16 @@ from providers.base import ProviderProfile
 _SLUG_PREFIX = "om-"
 _GROUP_ID = "omniroute"
 
-# Cannot-read-catalog fallback: the vendors OmniRoute is known to serve, so the
-# rows still exist (with empty model lists) instead of vanishing entirely.
+# Cannot-read-snapshot fallback: vendors OmniRoute served when this list was last
+# reconciled, so the rows still exist (with empty model lists) instead of vanishing
+# entirely on a machine that has never completed a catalog read. Trimmed to vendors
+# the router actually serves — `cloudflare-ai` and `duckduckgo-web` were dropped
+# upstream and their rows lingered here forever.
 _KNOWN_VENDORS: tuple[str, ...] = (
-    "cline", "nous-research", "routeway", "command-code", "cloudflare-ai", "nvidia",
+    "cline", "nous-research", "routeway", "command-code", "nvidia",
     "orcarouter", "openrouter", "kilocode", "codex", "grok-cli", "agnes", "AIHubMix",
     "groq", "gemini", "deepseek-web", "mistral", "morph", "kiro", "antigravity",
-    "github", "cloudflare-playground", "duckduckgo-web", "xkiro", "combo",
+    "github", "cloudflare-playground", "xkiro", "combo",
 )
 
 
@@ -87,10 +90,20 @@ def _safe(fn, fallback):
 
 
 def _build_profiles(cat):
-    """One profile per vendor, with that vendor's models as the offline fallback list."""
-    vendors = _safe(lambda: cat.catalog().vendors(), None) or {}
+    """One profile per vendor, for the vendor set in the offline snapshot.
+
+    Reads `catalog_offline()` (disk only, no HTTP): this runs at import during provider
+    discovery, so it must not block on the router. A live read happens in
+    `fetch_models()` once a picker/setup flow asks for models, and a vendor added in
+    OmniRoute appears after the next successful fetch refreshes the snapshot.
+    """
+    offline = _safe(lambda: cat.catalog_offline(), None)
+    vendors = (offline.vendors() if offline is not None else {}) or {}
     if not vendors:
         vendors = {v: [] for v in _KNOWN_VENDORS}
+    # One snapshot object, read once: calling `cat.catalog()` inside the per-model loop
+    # below re-entered the network fetch (measured 2.1s of a 3.2s boot with the router down).
+    models_by_id = offline.models if offline is not None else {}
 
     profiles = []
     for vendor, model_ids in sorted(vendors.items()):
@@ -102,7 +115,7 @@ def _build_profiles(cat):
 
         capabilities = {}
         for model_id in model_ids:
-            model = cat.catalog().models.get(model_id)
+            model = models_by_id.get(model_id)
             if model is None:
                 continue
             entry = {}
@@ -116,16 +129,20 @@ def _build_profiles(cat):
         profile = _VendorProfile(
             name=slug,
             display_name=f"OmniRoute · {label}",
-            description=(
-                f"OmniRoute ({label} — {len(model_ids)} models via the OmniRoute router)"
-                if model_ids else f"OmniRoute ({label})"
-            ),
+            description=f"OmniRoute ({label} via the OmniRoute router)",
             signup_url=_safe(lambda: cat.base_url().rsplit("/v1", 1)[0], None) or "",
             env_vars=tuple(cat.API_KEY_ENV_VARS) + tuple(cat.BASE_URL_ENV_VARS),
             base_url=_safe(lambda: cat.base_url(), None) or cat.DEFAULT_BASE_URL,
             auth_type="api_key",
             default_aux_model="",
-            fallback_models=tuple(model_ids),
+            # Deliberately EMPTY. Core's `merge_profile_catalog` treats a plugin's
+            # `fallback_models` as a CURATED allow-list and unions it into every live
+            # catalog refresh (`static_catalog(...) or profile.fallback_models`), so
+            # seeding it with the import-time snapshot pinned retired models forever:
+            # each refresh re-added the old ids, rows grew monotonically, and a vendor
+            # OmniRoute had dropped kept its row. The row still renders offline because
+            # `fetch_models()` below falls back to the on-disk snapshot on its own.
+            fallback_models=(),
             model_capabilities=capabilities,
             picker_group=(_GROUP_ID, "OmniRoute", "Every upstream provider OmniRoute routes to"),
         )
@@ -148,21 +165,26 @@ class _VendorProfile(ProviderProfile):
         """Only this vendor's models.
 
         The default implementation returns every model the endpoint serves, which
-        would put all ~2,150 OmniRoute models in each of the 26 vendor rows.
+        would put all ~2,400 OmniRoute models in each of the 24 vendor rows.
         """
         cat = self.cat
         if cat is None:
-            return list(self.fallback_models) or None
+            return None
+        # Live read (5-minute in-process cache); degrades to its own disk snapshot
+        # when the router is unreachable. `fallback_models` is intentionally empty
+        # (see the note in _build_profiles) so the snapshot is the sole offline source.
         catalog = _safe(lambda: cat.catalog(), None)
         if catalog is None or not catalog.models:
-            return list(self.fallback_models) or None
+            catalog = _safe(lambda: cat.catalog_offline(), None)
+        if catalog is None or not catalog.models:
+            return None
         # `vendor_models` already filters to chat models AND collapses the alias
         # twins OmniRoute lists (`cl/x` + `cline/x`) so a model appears once.
         models = _safe(lambda: catalog.vendor_models(self.vendor), None) or []
         # Combos lead their row so the `auto/*` entry points are the first thing seen.
         if self.vendor == cat.COMBO_OWNED_BY:
             models.sort()
-        return models or (list(self.fallback_models) or None)
+        return models or None
 
     def build_client_kwargs_extras(self, **context):
         """Attach the response hook that captures OmniRoute's chosen route.

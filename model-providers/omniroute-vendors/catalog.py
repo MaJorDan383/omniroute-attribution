@@ -26,6 +26,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+# Bumped when this module's public surface changes: a copy cached in sys.modules by an
+# earlier plugin load is re-executed rather than handed to newer caller code.
+MODULE_VERSION = 1
+
 # ── Configuration ──────────────────────────────────────────────────────────
 
 DEFAULT_BASE_URL = "http://localhost:20128/v1"
@@ -359,6 +363,10 @@ def _write_snapshot(models: dict[str, OmniModel]) -> None:
                 "owned_by": m.vendor,
                 "context_length": m.context_length,
                 "input_modalities": ["text"] + (["image"] if m.supports_vision else []),
+                # Persisted, NOT dropped: `is_chat` filters the snapshot path with this
+                # field, so omitting it made every offline read advertise image/video
+                # models (flux.1-*, agnes-image-*) as chat-completion rows.
+                "output_modalities": list(m.output_modalities),
                 "capabilities": {
                     "tool_calling": m.supports_tools,
                     "reasoning": m.supports_reasoning,
@@ -384,6 +392,34 @@ def catalog_cached() -> "OmniCatalog | None":
     this and fall back to a heuristic rather than fetching.
     """
     return _CACHE
+
+
+def catalog_offline() -> OmniCatalog:
+    """The last on-disk snapshot, with NO network access.
+
+    Provider discovery imports this plugin during startup, so the vendor list must
+    come from disk: a blocking `/models` read here costs every launch its HTTP
+    round-trip, and a router that is down at logon adds the full `HTTP_TIMEOUT_SECONDS`
+    to gateway start (measured: 3.2s before the row list even exists).
+
+    Seeds `_CACHE` (only when empty) with `fetched_at=0.0` so nothing else has to
+    re-read the file, and so the two callers that matter keep working:
+
+    * `catalog_cached()` — the attribution plugin's network-free combo check — now
+      has a populated map at import instead of falling back to id shape, which would
+      silently miss combos that are not named `auto/*` (e.g. `Hand Picked`).
+    * `catalog()` — `fetched_at=0.0` is always older than `CATALOG_TTL_SECONDS`, so a
+      snapshot NEVER satisfies a later live fetch. It also becomes the "keep serving
+      the last good catalog" fallback when that fetch fails, which is exactly right.
+    """
+    global _CACHE
+    if _CACHE is not None and _CACHE.models:
+        return _CACHE
+    models = _read_snapshot()
+    snapshot = OmniCatalog(models=models, fetched_at=0.0, source="disk" if models else "empty")
+    if models:
+        _CACHE = snapshot
+    return snapshot
 
 
 def catalog(*, force_refresh: bool = False) -> OmniCatalog:

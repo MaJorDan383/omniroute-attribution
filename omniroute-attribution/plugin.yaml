@@ -1,5 +1,5 @@
 name: omniroute-attribution
-version: "0.1.0"
+version: "0.2.0"
 description: Append the resolved model and provider to replies OmniRoute served via a combo
 provides_hooks:
   - transform_llm_output

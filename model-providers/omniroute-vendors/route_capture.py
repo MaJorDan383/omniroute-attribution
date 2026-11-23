@@ -1,124 +1,274 @@
-"""OmniRoute response-header capture for the vendor profiles.
+"""OmniRoute route capture for the vendor profiles.
 
-OmniRoute answers every request with the route it actually took:
+OmniRoute reports the route it actually took, but *how* depends on the wire:
 
-    x-omniroute-model:    openrouter/free
-    x-omniroute-provider: openrouter
+* **Non-streamed** replies carry the attribution as response headers
+  (``x-omniroute-model`` / ``x-omniroute-provider`` / ``x-omniroute-decision``).
+* **Streamed** replies carry NO ``x-omniroute-*`` headers at all — only the SSE
+  body's per-chunk ``model`` field names the upstream model (after a leading
+  ``{"id": "chatcmpl-keepalive", "model": "keepalive"}`` chunk).
 
-The OpenAI SDK's parsed response drops HTTP headers, so Hermes never sees them —
-and the body's ``model`` field is the *upstream provider's own* id
-(``baidu/ernie-5.5-flash-preview:free``), which is not a catalog id and cannot be
-mapped back to a vendor reliably: measured over 8 live combo calls, 0 served ids
-existed in OmniRoute's catalog, and 149 catalog suffixes map to more than one
-vendor. The header is the only trustworthy source.
+Hermes streams by default, so headers alone would mean no attribution on the
+turns that matter. The OpenAI SDK's parsed objects drop both, so the capture has
+to happen at the ``httpx`` layer — the same seam Hermes itself uses for LiteLLM
+routes in ``agent/served_model.py``.
 
-So this module installs an ``httpx`` response hook — the same seam Hermes itself
-uses for LiteLLM routes in ``agent/served_model.py`` — on the client built for
-OmniRoute. The hook records the route on a thread-local; the caller reads it
-immediately after the request returns, so concurrent sessions cannot
-cross-contaminate.
+Two properties this module keeps, because Hermes breaks the naive version of
+both:
+
+1. **Cross-thread.** Streamed requests run on a request worker thread
+   (``agent/chat_completion_helpers._StreamingCall.run``), while the caller that
+   wants the answer stays on the turn thread; a ``threading.local`` silently
+   loses the route. Instead the caller stamps every outgoing request with
+   ``x-hermes-route-key`` and the hook keys the capture by that value, read back
+   from ``response.request.headers`` — same request, any thread, and no race
+   between concurrent sessions.
+2. **Body-aware.** When the response is ``text/event-stream`` with no
+   attribution headers, the hook wraps ``iter_bytes`` and sniffs the first real
+   ``model`` out of the stream as it is consumed. The wrapper is a pass-through:
+   bytes are yielded unchanged, in order, with normal back-pressure.
 """
 
 from __future__ import annotations
 
+import logging
+import re
 import threading
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# Bumped when the capture API changes: the attribution plugin re-executes a cached
+# copy that predates it (a plugin reload would otherwise hand new code an old module).
+MODULE_VERSION = 2
 
 HEADER_MODEL = "x-omniroute-model"
 HEADER_PROVIDER = "x-omniroute-provider"
 HEADER_DECISION = "x-omniroute-decision"
 
+# Opaque per-request marker the caller injects; the hook reads it back off the
+# response's own request object. Never decoded — both sides build the same string.
+KEY_HEADER = "x-hermes-route-key"
+
 _HOOK_MARK = "_hermes_omniroute_route_hook"
 
-_LOCAL = threading.local()
+# A streamed chunk can carry a placeholder model id; never treat it as a route.
+_PLACEHOLDER_MODELS = frozenset({"", "keepalive", "auto"})
 
-# ── Turn-scoped footer memo (process-wide) ─────────────────────────────────
-#
-# Lives here, not in a plugin module, because this module is loaded under a stable
-# sys.modules name and therefore survives a plugin reload with ONE instance: a
-# reloaded plugin module would otherwise store into a fresh dict while a previously
-# registered callback read the old one, silently dropping footers.
-_MEMO: dict = {}
-_MEMO_LOCK = threading.Lock()
-_MEMO_MAX = 256
+_MODEL_FIELD = re.compile(rb'"model"\s*:\s*"([^"]{1,200})"')
+
+# Sniff window: keep a tail across chunk boundaries so a JSON string split between
+# two reads still matches, instead of buffering the whole stream.
+_SNIFF_TAIL = 2048
+_SNIFF_MAX = 65536
+
+# ── Route registry (process-wide, keyed by the request marker) ─────────────
+
+_ROUTES: dict[str, dict] = {}
+_ROUTES_LOCK = threading.Lock()
+_ROUTES_MAX = 256
 
 
-def remember_turn(key: tuple, footer: str) -> None:
-    """Record the footer owed to one turn (bounded, FIFO eviction)."""
-    if not key or not footer:
+def encode_key(session_id: Any, turn_id: Any) -> str:
+    """The marker for one turn: identical on the middleware and transform sides."""
+    return f"{session_id or ''}|{turn_id or ''}"
+
+
+def _evict_locked() -> None:
+    if len(_ROUTES) >= _ROUTES_MAX:
+        for stale in list(_ROUTES)[: _ROUTES_MAX // 4]:
+            _ROUTES.pop(stale, None)
+
+
+def clear_route(key: str) -> None:
+    """Forget any route recorded for *key* (called before each request)."""
+    if not key:
         return
-    with _MEMO_LOCK:
-        if len(_MEMO) >= _MEMO_MAX:
-            for stale in list(_MEMO)[: _MEMO_MAX // 4]:
-                _MEMO.pop(stale, None)
-        _MEMO[key] = footer
+    with _ROUTES_LOCK:
+        _ROUTES.pop(key, None)
 
 
-def claim_turn(key: tuple) -> str | None:
-    """Take (and remove) the footer owed to one turn."""
-    with _MEMO_LOCK:
-        return _MEMO.pop(key, None)
+def remember_route(key: str, route: dict) -> None:
+    """Record the route served for *key*."""
+    if not key or not route:
+        return
+    with _ROUTES_LOCK:
+        _evict_locked()
+        _ROUTES[key] = route
 
 
-def peek_turn(key: tuple) -> str | None:
-    with _MEMO_LOCK:
-        return _MEMO.get(key)
+def route_for(key: str) -> dict | None:
+    """The route recorded for *key*, without consuming it."""
+    if not key:
+        return None
+    with _ROUTES_LOCK:
+        return _ROUTES.get(key)
 
 
-def last_route() -> dict | None:
-    """The route captured for the most recent successful request on this thread."""
-    return getattr(_LOCAL, "route", None)
+def claim_route(key: str) -> dict | None:
+    """Take (and remove) the route recorded for *key* — one footer per turn."""
+    if not key:
+        return None
+    with _ROUTES_LOCK:
+        return _ROUTES.pop(key, None)
 
 
-def clear_route() -> None:
-    """Forget this thread's last route (called before each request)."""
-    _LOCAL.route = None
+# ── httpx hook ─────────────────────────────────────────────────────────────
 
 
-def _looks_like_omniroute(base_url: str) -> bool:
-    url = str(base_url or "").lower()
-    return "20128" in url or "omniroute" in url
+def _request_key(response: Any) -> str:
+    """The marker this response's request carried, or "" for a foreign request."""
+    request = getattr(response, "request", None)
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return ""
+    try:
+        return str(headers.get(KEY_HEADER) or "").strip()
+    except Exception:
+        return ""
+
+
+def _route_from_headers(headers: Any) -> dict | None:
+    model = str(headers.get(HEADER_MODEL) or "").strip()
+    provider = str(headers.get(HEADER_PROVIDER) or "").strip()
+    if not model:
+        return None
+    return {
+        "model": model,
+        "provider": provider,
+        "decision": str(headers.get(HEADER_DECISION) or "").strip(),
+        "source": "header",
+    }
+
+
+def _is_event_stream(response: Any) -> bool:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return False
+    try:
+        return "text/event-stream" in str(headers.get("content-type") or "").lower()
+    except Exception:
+        return False
+
+
+def _sniff_stream(response: Any, key: str) -> None:
+    """Record the served model from the SSE body as it goes past.
+
+    ``iter_text``/``iter_lines`` both delegate to ``iter_bytes``, so wrapping that
+    one method covers every consumer (the OpenAI SDK reads ``iter_lines``).
+    """
+    original = getattr(response, "iter_bytes", None)
+    if original is None or getattr(original, "_hermes_omni_sniff", False):
+        return
+    state = {"pending": b"", "done": False}
+
+    def sniffing_iter(*args: Any, **kwargs: Any):
+        for chunk in original(*args, **kwargs):
+            if not state["done"] and chunk:
+                state["pending"] = (state["pending"] + chunk)[-_SNIFF_MAX:]
+                for match in _MODEL_FIELD.finditer(state["pending"]):
+                    served = match.group(1).decode("utf-8", "replace").strip()
+                    if served and served.lower() not in _PLACEHOLDER_MODELS:
+                        state["done"] = True
+                        state["pending"] = b""
+                        remember_route(
+                            key, {"model": served, "provider": "", "decision": "", "source": "stream"}
+                        )
+                        break
+                if not state["done"] and len(state["pending"]) > _SNIFF_TAIL:
+                    state["pending"] = state["pending"][-_SNIFF_TAIL:]
+            yield chunk
+
+    setattr(sniffing_iter, "_hermes_omni_sniff", True)
+    try:
+        response.iter_bytes = sniffing_iter
+    except Exception:
+        logger.debug("OmniRoute stream sniff install skipped", exc_info=True)
 
 
 def _on_response(response: Any) -> None:
-    """httpx response hook: record OmniRoute's route headers on this thread."""
+    """httpx response hook: record OmniRoute's route for the request that asked."""
     try:
+        key = _request_key(response)
+        if not key:
+            return
+        status = int(getattr(response, "status_code", 0) or 0)
+        if not 200 <= status < 300:
+            return
         headers = getattr(response, "headers", None)
         if headers is None:
             return
-        model = headers.get(HEADER_MODEL) or ""
-        provider = headers.get(HEADER_PROVIDER) or ""
-        if not model and not provider:
+        route = _route_from_headers(headers)
+        if route is not None:
+            remember_route(key, route)
             return
-        if not (200 <= int(getattr(response, "status_code", 0) or 0) < 300):
-            return
-        _LOCAL.route = {
-            "model": str(model).strip(),
-            "provider": str(provider).strip(),
-            "decision": str(headers.get(HEADER_DECISION) or "").strip(),
-        }
+        # No attribution headers: a streamed reply names the served model in-band.
+        if _is_event_stream(response):
+            _sniff_stream(response, key)
     except Exception:
-        pass
+        logger.debug("OmniRoute route capture skipped", exc_info=True)
 
 
 setattr(_on_response, _HOOK_MARK, True)
 
 
-def build_http_client(base_url: str, *, verify: Any = True) -> Any:
-    """An httpx client matching Hermes' streaming needs, plus the route hook.
+# ── Client construction ────────────────────────────────────────────────────
 
-    ``read=None`` mirrors ``agent.process_bootstrap.build_keepalive_http_client``:
-    an SSE stream can stay quiet far longer than any fixed read timeout, so a
-    finite read timeout would abort long combo turns.
+
+def _install_hook(client: Any) -> Any:
+    """Append the capture hook to *client*'s response hooks (idempotent)."""
+    hooks = getattr(client, "event_hooks", None)
+    if not isinstance(hooks, dict):
+        return client
+    existing = tuple(hooks.get("response", ()) or ())
+    if any(getattr(hook, _HOOK_MARK, False) for hook in existing):
+        return client
+    try:
+        # httpx copies on assignment; rebuild the mapping instead of mutating the live list.
+        client.event_hooks = {**hooks, "response": [*existing, _on_response]}
+    except Exception:
+        logger.debug("OmniRoute route hook install skipped", exc_info=True)
+    return client
+
+
+def _core_client(base_url: str, verify: Any) -> Any:
+    """Hermes' own keepalive client for this endpoint (timeout/proxy/TLS policy included)."""
+    try:
+        from agent import process_bootstrap
+        from agent.ssl_verify import resolve_httpx_verify
+
+        resolved = resolve_httpx_verify(base_url=base_url) if verify is None else verify
+        return process_bootstrap.build_keepalive_http_client(base_url, verify=resolved)
+    except Exception:
+        logger.debug("OmniRoute keepalive client unavailable; falling back", exc_info=True)
+        return None
+
+
+def build_http_client(base_url: str, *, verify: Any = None) -> Any:
+    """An httpx client for OmniRoute carrying the route-capture hook.
+
+    Built from Hermes' own keepalive client whenever it is importable, so this
+    provider keeps core's SSE-safe read timeout, shared transport, proxy policy and
+    resolved TLS verification instead of silently overriding them.
     """
+    client = _core_client(base_url, verify)
+    if client is not None:
+        return _install_hook(client)
+
     import httpx
 
-    return httpx.Client(
-        timeout=httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0),
-        limits=httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=20.0),
-        event_hooks={"response": [_on_response]},
-        verify=verify,
+    return _install_hook(
+        httpx.Client(
+            timeout=httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0),
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=20.0),
+            verify=True if verify is None else verify,
+        )
     )
+
+
+def _looks_like_omniroute(base_url: str) -> bool:
+    url = str(base_url or "").lower()
+    return "20128" in url or "omniroute" in url
 
 
 def client_kwargs_extras(*, base_url: str = "", **_: Any) -> dict:

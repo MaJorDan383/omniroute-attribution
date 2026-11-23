@@ -1,24 +1,29 @@
 """Append the resolved model + provider to replies OmniRoute routed via a combo.
 
 OmniRoute's `auto/*` (and `Hand Picked`) combos pick an upstream model per request,
-so a reply to `auto/best-coding` may actually be served by `openrouter/free`. The
-request never names that model and Hermes reports the model it asked for, so which
-model really answered is invisible — unless the router says so.
+so a reply to `auto/best-coding` may actually be served by `nvidia`. The request
+never names that model and Hermes reports the model it asked for, so which model
+really answered is invisible — unless the router says so.
 
-OmniRoute does: `x-omniroute-model` and `x-omniroute-provider` on every response.
-Those headers are read by the vendor profiles' httpx response hook (see
-`route_capture.py` in `model-providers/omniroute-vendors/`) and left on a
-thread-local, because the SDK's parsed response object drops them.
+The router says so differently per wire:
+
+* **Non-streamed**: `x-omniroute-model` / `x-omniroute-provider` response headers.
+* **Streamed**: no `x-omniroute-*` headers at all; only the SSE body's per-chunk
+  `model` field names the served model.
+
+Hermes streams by default and issues streamed requests on a worker thread, so the
+capture is keyed by a per-request marker instead of a thread-local, and it reads
+the served model out of the stream body when the headers are absent. See
+`route_capture.py` in `model-providers/omniroute-vendors/`.
 
 This plugin turns that into a footer on the final reply:
 
-    ◆ openrouter / free
+    ◆ nvidia / minimaxai/minimax-m3.1-flash
 
-* `llm_execution` middleware runs around the provider call, i.e. on the same thread
-  that made the request, so it can read the captured route immediately and store it
-  under the turn.
-* `transform_llm_output` appends the footer once at the end of the turn, when the
-  final text exists.
+* `llm_execution` middleware stamps the outgoing request with
+  `x-hermes-route-key` and clears the turn's stale route.
+* `transform_llm_output` runs at the end of the turn — after the stream has been
+  consumed — and appends the footer once.
 
 Only combo-routed turns are annotated; a pinned model already names itself.
 The rewrite is append-only so streamed deltas stay a valid prefix of the final text
@@ -28,8 +33,11 @@ The rewrite is append-only so streamed deltas stay a valid prefix of the final t
 from __future__ import annotations
 
 import importlib.util
+import logging
 import sys
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # ── Shared modules ─────────────────────────────────────────────────────────
 #
@@ -40,15 +48,28 @@ from pathlib import Path
 
 _VENDORS_DIR = Path(__file__).resolve().parent.parent / "model-providers" / "omniroute-vendors"
 
+# The shared modules keep state across a plugin reload, so a cached copy can predate
+# this plugin's code. These are the versions this file was written against.
+_CATALOG_VERSION = 1
+_CAPTURE_VERSION = 2
 
-def _shared(name: str, filename: str):
+
+def _shared(name: str, filename: str, min_version: int):
     module = sys.modules.get(name)
-    if module is not None:
+    if module is not None and int(getattr(module, "MODULE_VERSION", 0) or 0) >= min_version:
         return module
     path = _VENDORS_DIR / filename
     if not path.exists():
         return None
     try:
+        if module is not None:
+            # Stale copy from before a reload: re-execute into the SAME module object
+            # so every holder of the reference sees the current code.
+            spec = importlib.util.spec_from_file_location(name, path)
+            if spec is None or spec.loader is None:
+                return None
+            spec.loader.exec_module(module)
+            return module
         spec = importlib.util.spec_from_file_location(name, path)
         if spec is None or spec.loader is None:
             return None
@@ -57,53 +78,54 @@ def _shared(name: str, filename: str):
         spec.loader.exec_module(module)
         return module
     except Exception:
-        sys.modules.pop(name, None)
+        logger.debug("shared OmniRoute module %s unavailable", name, exc_info=True)
+        if name not in sys.modules or sys.modules.get(name) is module:
+            sys.modules.pop(name, None)
         return None
 
 
 def _catalog_module():
-    return _shared("hermes_omniroute_catalog", "catalog.py")
+    return _shared("hermes_omniroute_catalog", "catalog.py", _CATALOG_VERSION)
 
 
 def _capture_module():
-    return _shared("hermes_omniroute_route", "route_capture.py")
+    return _shared("hermes_omniroute_route", "route_capture.py", _CAPTURE_VERSION)
 
 
-# ── Turn-scoped route memo ─────────────────────────────────────────────────
-#
-# The memo itself lives in the shared `route_capture` module (loaded under a stable
-# sys.modules name), so it survives a plugin reload with a single instance. These
-# helpers are the typed accessors this plugin uses.
-
-
-def _memo_key(kwargs) -> tuple[str, str]:
-    """Key the memo by session + turn.
-
-    Used identically by the middleware and the output transform so a footer can only
-    be claimed by the turn that earned it. When a caller sends no turn id, the api
-    request id stands in (never an empty key, which would let any turn claim it).
-    """
-    session = str(kwargs.get("session_id") or "")
-    turn = str(kwargs.get("turn_id") or "")
-    request_id = str(kwargs.get("api_request_id") or "")
-    return (session, turn or request_id)
-
-
-def _remember(key: tuple[str, str], footer: str) -> None:
-    """Store this turn's footer in the shared (reload-stable) memo."""
-    capture = _capture_module()
-    if capture is None:
-        return
-    capture.remember_turn(key, footer)
-
-
-def _claim(key: tuple[str, str]) -> str | None:
-    """Take this turn's footer out of the shared memo."""
-    capture = _capture_module()
-    if capture is None:
+def _catalog():
+    """The catalog without touching the network (disk snapshot at worst)."""
+    module = _catalog_module()
+    if module is None:
         return None
-    return capture.claim_turn(key)
+    try:
+        known = module.catalog_cached()
+        if known is not None and known.models:
+            return known
+        # First use in a process that did not load the vendor component: the on-disk
+        # snapshot is enough to recognise combos like `Hand Picked` and to name a
+        # vendor for a served model. One small file read, never HTTP.
+        known = module.catalog_offline()
+        return known if known is not None and known.models else None
+    except Exception:
+        return None
 
+
+# ── Turn identity ──────────────────────────────────────────────────────────
+
+
+def _turn_key(kwargs) -> str:
+    """The marker for this turn, or "" when it has no identity.
+
+    Built only from the turn id: `transform_llm_output` is never given an API
+    request id, so keying on that would make the two sides disagree and silently
+    drop every footer.
+    """
+    capture = _capture_module()
+    turn = str(kwargs.get("turn_id") or "").strip()
+    if not turn:
+        return ""
+    session = str(kwargs.get("session_id") or "").strip()
+    return capture.encode_key(session, turn) if capture is not None else f"{session}|{turn}"
 
 
 # ── Route interpretation ───────────────────────────────────────────────────
@@ -139,30 +161,40 @@ def _is_combo_model(model_id: str) -> bool:
 
     Combos are the only models whose resolved upstream differs from the requested
     id, so they are the only ones needing a footer. Asked of the shared catalog
-    (`owned_by == "combo"`); an unknown `auto/*` id counts as a combo.
+    (`owned_by == "combo"`), which covers `Hand Picked` as well as `auto/*`; an
+    unknown `auto/*` id counts as a combo.
     """
     model_id = str(model_id or "").strip()
     if not model_id:
         return False
-    try:
-        module = _catalog_module()
-        if module is not None:
-            # Hot path: never fetch. Use the in-process catalog if discovery already
-            # loaded it, else fall back to the id's shape.
-            known = module.catalog_cached()
-            if known is not None and model_id in known.models:
-                return known.is_combo(model_id)
-    except Exception:
-        pass
+    known = _catalog()
+    if known is not None and model_id in known.models:
+        return known.is_combo(model_id)
     return model_id.split("/", 1)[0] == "auto"
 
 
+def _vendor_for(served_model: str) -> str:
+    """The upstream vendor a served model id belongs to, when unambiguous."""
+    known = _catalog()
+    if known is None:
+        return ""
+    try:
+        vendor, _catalog_id = known.resolve_vendor(served_model)
+    except Exception:
+        return ""
+    vendor = str(vendor or "").strip()
+    return "" if vendor.lower() == "combo" else vendor
+
+
 def _footer_for(route: dict) -> str:
-    """`◆ openrouter / free` from a captured route."""
+    """`◆ nvidia / minimaxai/x` from a captured route."""
     provider = str(route.get("provider") or "").strip()
     model = str(route.get("model") or "").strip()
     if not model:
         return ""
+    if not provider:
+        # Streamed replies name only the model; the catalog knows who serves it.
+        provider = _vendor_for(model)
     # OmniRoute names the served model with the upstream's own namespace
     # (`openrouter/free`, `baidu/ernie:free`). When it matches the provider, drop the
     # repeated prefix; otherwise the model is the whole answer.
@@ -178,44 +210,40 @@ def _footer_for(route: dict) -> str:
 
 def on_llm_execution(**kwargs):
     """Wrap the provider call so the route OmniRoute chose can be read for this turn."""
-    request = kwargs.get("request") or {}
+    request = kwargs.get("request")
     next_call = kwargs.get("next_call")
     if next_call is None:
         return None
+    if request is None:
+        request = {}
+    if not isinstance(request, dict):
+        return next_call(request)
 
     if not _is_omniroute_turn(kwargs):
         return next_call(request)
 
+    requested = str(request.get("model") or kwargs.get("model") or "").strip()
+    # Only combo requests get attributed: a pinned model IS the model.
+    if not _is_combo_model(requested):
+        return next_call(request)
+
     capture = _capture_module()
-    if capture is not None:
-        # Drop any route left by an earlier request on this worker thread, so a
-        # response that carries no headers cannot inherit a stale identity.
-        try:
-            capture.clear_route()
-        except Exception:
-            pass
+    key = _turn_key(kwargs)
+    if capture is None or not key:
+        return next_call(request)
 
-    response = next_call(request)
-
+    # Stamp the request so the httpx hook can key its capture to this turn from
+    # whatever thread the request ends up running on, and drop any route an earlier
+    # call in this turn left behind.
     try:
-        requested = str(request.get("model") or kwargs.get("model") or "").strip()
-        # Only combo requests get attributed: a pinned model IS the model.
-        if not _is_combo_model(requested):
-            return response
-
-        route = capture.last_route() if capture is not None else None
-        if not route:
-            return response
-        served = str(route.get("model") or "").strip()
-        if not served or served.lower() == "keepalive":
-            return response
-        footer = _footer_for(route)
-        if footer:
-            _remember(_memo_key(kwargs), footer)
+        capture.clear_route(key)
+        headers = dict(request.get("extra_headers") or {})
+        headers[capture.KEY_HEADER] = key
+        request = {**request, "extra_headers": headers}
     except Exception:
-        pass
+        logger.debug("OmniRoute route marker skipped", exc_info=True)
 
-    return response
+    return next_call(request)
 
 
 def on_transform_output(**kwargs):
@@ -224,12 +252,28 @@ def on_transform_output(**kwargs):
     if not isinstance(response_text, str) or not response_text.strip():
         return None
 
-    key = _memo_key(kwargs)
-    footer = _claim(key)
-    if not footer:
+    capture = _capture_module()
+    key = _turn_key(kwargs)
+    if capture is None or not key:
         return None
 
-    if footer in response_text:
+    requested = str(kwargs.get("model") or "").strip()
+    if requested and not _is_combo_model(requested):
+        return None
+
+    route = capture.claim_route(key)
+    if not route:
+        return None
+
+    served = str(route.get("model") or "").strip()
+    if not served or served.lower() in ("keepalive", "auto"):
+        return None
+    # A router that echoes the requested id told us nothing.
+    if requested and (served.lower() == requested.lower() or requested.lower().endswith("/" + served.lower())):
+        return None
+
+    footer = _footer_for(route)
+    if not footer or footer in response_text:
         return None
 
     separator = "" if response_text.endswith("\n") else "\n\n"

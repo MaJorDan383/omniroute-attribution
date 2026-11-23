@@ -41,7 +41,7 @@ end of any reply that a combo produced:
 
 ```
 Sure — here's the fix …
-◆ openrouter / baidu/ernie-5.5-flash-preview:free
+◆ nvidia / minimaxai/minimax-m3.1-flash
 ```
 
 Only combo replies get a footer. A pinned model already names itself, so it stays
@@ -49,29 +49,37 @@ clean.
 
 ## How it works
 
-OmniRoute stamps the real route on every response:
+OmniRoute reports what it routed to, but **not the same way on both wires**:
 
 ```
-x-omniroute-model:    openrouter/free
-x-omniroute-provider: openrouter
-x-omniroute-decision: strategy=auto; provider=openrouter; latency_ms=679
+non-streamed reply      x-omniroute-model:    minimaxai/minimax-m3.1-flash
+                        x-omniroute-provider: nvidia
+                        x-omniroute-decision: strategy=auto; provider=nvidia; latency_ms=679
+
+streamed reply          (no x-omniroute-* headers at all)
+                        data: {"id":"chatcmpl-keepalive","model":"keepalive", …}
+                        data: {"id":"chatcmpl-…","model":"minimaxai/minimax-m3.1-flash", …}
 ```
 
-The OpenAI SDK's parsed object drops headers, and the body's `model` field carries
-the *upstream provider's own* id — measured over 8 live combo calls, **0** of those
-served ids existed in OmniRoute's catalog, and 149 catalog suffixes map to more than
-one vendor. So the header is the only trustworthy source, and it has to be read at
-the HTTP layer:
+Hermes streams by default, so a header-only design would never fire on the turns
+that matter. The OpenAI SDK's parsed objects drop headers, and streamed requests run
+on a *worker thread*, so the capture cannot live on a `threading.local` either. What
+it does instead:
 
-- `omniroute-vendors` supplies an `http_client` through its
-  `build_client_kwargs_extras` profile hook with an httpx response hook attached
-  (the same seam Hermes uses for LiteLLM routes in `agent/served_model.py`).
-- The hook parks the route on a `threading.local`, so concurrent sessions can't
-  cross-contaminate.
-- `omniroute-attribution` reads it inside `llm_execution` middleware (which runs on
-  the calling thread, right around the request) and stores it under
-  `(session_id, turn_id)`.
-- `transform_llm_output` appends the footer once, at the end of the turn.
+- `omniroute-vendors` supplies an `http_client` through `build_client_kwargs_extras`
+  with an httpx response hook (the same seam Hermes uses for LiteLLM routes in
+  `agent/served_model.py`). It is built from Hermes' own keepalive client, so the
+  provider keeps core's SSE-safe read timeout, proxy policy and TLS config.
+- `omniroute-attribution`'s `llm_execution` middleware stamps each combo request with
+  `x-hermes-route-key: <session>|<turn>` and clears that turn's stale route.
+- The hook reads the marker back from `response.request.headers` — same request, any
+  thread — and records the route. Headers when they exist; otherwise, for
+  `text/event-stream`, it sniffs the first real `model` out of the SSE body as it
+  streams past (a pass-through wrapper on `iter_bytes`).
+- `transform_llm_output` runs at the end of the turn — after the stream has been
+  consumed — and appends the footer once. A streamed route names only the model; the
+  vendor is resolved from the catalog (`resolve_vendor`), and the footer falls back
+  to `◆ <model>` when the served id is ambiguous.
 
 The rewrite is **append-only** so the already-streamed deltas remain a valid prefix
 of the final text. (`hold_stream=True` would disable streaming for the profile,
@@ -122,6 +130,17 @@ discovery).
   (`om-openrouter` + `openrouter/baidu/x:free`). Ask for a bare upstream id without
   the vendor namespace and OmniRoute may 404 — that's router behavior, not the
   plugin's.
-- Attribution needs the response headers, so it works for requests made through a
-  client built by Hermes. A turn that bypasses the profile's client construction
-  gets no footer (fail-open, never a wrong one).
+- **One footer per turn.** Attribution follows the last routed call in the turn, so a
+  multi-call tool turn reports the model that produced the final text.
+- **The footer is part of the reply.** It is appended before the assistant row is
+  persisted, so it is what the transcript stores and what the next turn's history
+  replays.
+- **Streamed attribution is model-first.** OmniRoute sends no provider header on a
+  stream, so the vendor comes from the catalog (`nvidia` for
+  `minimaxai/minimax-m3.1-flash`); an id the catalog cannot place yields
+  `◆ <model>` alone rather than a guessed vendor.
+- **One deliberate private import.** `route_capture.build_http_client` asks core for
+  its own keepalive client (`agent.process_bootstrap` + `agent.ssl_verify`) so this
+  provider keeps core's transport policy instead of replacing it; if those move, it
+  falls back to a local `httpx.Client` and attribution keeps working. `hermes plugins
+  validate` reports this as a warning, not a failure.

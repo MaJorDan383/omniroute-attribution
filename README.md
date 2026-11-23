@@ -6,7 +6,7 @@ plugin-only — none patch Hermes itself.
 | Path | Kind | What it does |
 |---|---|---|
 | [`model-providers/omniroute-vendors/`](model-providers/omniroute-vendors/) | `model-provider` | Exposes [OmniRoute](https://github.com/mobidian/omniroute)'s upstream vendors as individual Hermes model-picker rows instead of one flat 2,000-model row. |
-| [`omniroute-attribution/`](omniroute-attribution/) | general plugin | Appends the resolved model + provider to the end of replies OmniRoute served via an `auto/*` combo. |
+| [`omniroute-attribution/`](omniroute-attribution/) | general plugin | Appends the resolved model + provider to the end of replies OmniRoute served via one of its routing combos (`auto/*`, `Hand Picked`). |
 
 ## Install
 
@@ -62,8 +62,14 @@ alias ids stay resolvable for the attribution footer.
 And a combo reply ends with the route it actually took:
 
 ```
-◆ openrouter / baidu/ernie-5.5-flash-preview:free
+◆ nvidia / minimaxai/minimax-m3.1-flash
 ```
+
+Attribution works on streamed replies too. OmniRoute sends no `x-omniroute-*`
+headers while streaming, so the served model comes from the SSE body and the vendor
+from the catalog — see the attribution README for why a header-only or
+`threading.local` design silently produces nothing on the turns Hermes actually
+runs.
 
 ## Configuration
 
