@@ -132,6 +132,14 @@ custom`) is the only proof the local server answered.
   (an invisible console that grandchildren inherit) plus `STARTUPINFO`/`SW_HIDE`, matching
   what Studio's own `windows_hidden_subprocess_kwargs()` does. Detaching was never what
   kept the server alive — a Windows child outlives its parent either way (verified both).
+- **A backend the app adopts lacked desktop parity.** Unsloth's Tauri app spawns its
+  backend with `UNSLOTH_STUDIO_DESKTOP_OWNER_TOKEN`/`_KIND=tauri`, which is what enables
+  stdio MCP servers on loopback and frontend serving for a live Remote-access tunnel. A
+  plain headless spawn has neither, so when the running app adopts that server it silently
+  loses both features. The plugin now passes the app's own secret and PID **when the app is
+  running** — the backend then behaves exactly like one the app started, parent watchdog
+  included (correct: it should die with its owner). With the app **closed** it passes
+  nothing, so a headless backend still outlives Hermes.
 - **Boolean settings arrive as strings.** `hermes config set` can store `"false"`,
   which is truthy; flags are coerced through the same tolerance core uses.
 - **Config churn.** The id comparison is set-based and preserves existing order, so a

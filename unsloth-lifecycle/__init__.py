@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 6
+MODULE_VERSION = 7
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -418,6 +418,70 @@ def _hidden_popen_kwargs() -> dict:
     return kwargs
 
 
+def _desktop_app_pid() -> int:
+    """PID of the Unsloth desktop app (``unsloth-studio.exe``), or 0 when it is not running.
+
+    Only called on the slow spawn path, and only to decide whether to spawn with desktop
+    parity. ``tasklist`` costs ~80 ms, which is irrelevant there.
+    """
+    if os.name != "nt":
+        return 0
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq unsloth-studio.exe", "/NH", "/FO", "CSV"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+        ).stdout
+        for line in out.splitlines():
+            parts = [p.strip('"') for p in line.split('","')]
+            if len(parts) >= 2 and parts[0].lower().startswith("unsloth-studio"):
+                if parts[1].isdigit():
+                    return int(parts[1])
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: desktop app probe failed", exc_info=True)
+    return 0
+
+
+def _desktop_owner_env(home: Path) -> dict:
+    """Env that makes the spawned server indistinguishable from the desktop app's own.
+
+    Unsloth's Tauri app spawns its backend with ``UNSLOTH_STUDIO_DESKTOP_OWNER_TOKEN`` and
+    ``..._KIND=tauri``. That flag is what enables two behaviours a plain headless backend
+    does **not** get:
+
+    * ``apply_stdio_mcp_loopback_default()`` — stdio MCP servers allowed on loopback;
+    * frontend serving for a live Remote-access tunnel (``_frontend_serving_mode``).
+
+    So a server spawned without it, which the app then adopts, silently lacks both. Since
+    the whole point is not to interfere with normal Unsloth use, we pass the app's own
+    secret and PID whenever the app is running: the backend then behaves exactly like one
+    the app started itself, including the parent watchdog (it shuts down with the app,
+    which is the correct lifetime when the app is the owner).
+
+    With the app closed we deliberately pass nothing: a headless backend must survive
+    Hermes exiting.
+    """
+    pid = _desktop_app_pid()
+    if not pid:
+        return {}
+    try:
+        secret_file = home / "auth" / ".desktop_secret"
+        token = secret_file.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: no desktop secret; spawning without desktop parity",
+                     exc_info=True)
+        return {}
+    if not token:
+        return {}
+    logger.info("unsloth-lifecycle: desktop app is running (pid %s); spawning with desktop parity",
+                pid)
+    return {
+        "UNSLOTH_STUDIO_DESKTOP_OWNER_TOKEN": token,
+        "UNSLOTH_STUDIO_DESKTOP_OWNER_KIND": "tauri",
+        "UNSLOTH_STUDIO_DESKTOP_OWNER_PID": str(pid),
+    }
+
+
 def _spawn_server(home: Path, base_url: str) -> bool:
     """Start the API headless and windowless. Returns False when it could not be launched.
 
@@ -437,7 +501,7 @@ def _spawn_server(home: Path, base_url: str) -> bool:
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
-        "env": _clean_env(),
+        "env": {**_clean_env(), **_desktop_owner_env(home)},
         **_hidden_popen_kwargs(),
     }
 
