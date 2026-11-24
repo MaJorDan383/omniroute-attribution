@@ -32,7 +32,7 @@ import {
   DropdownMenuTrigger,
   useQuery
 } from '@hermes/plugin-sdk'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { jsx } from 'react/jsx-runtime'
 
 const ID = 'unsloth-lifecycle'
@@ -66,6 +66,18 @@ function UnslothChip({ ctx }) {
   })
   const [busyUnload, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
+  // Bounded poll + unmount safety: a plugin reload during an unload otherwise
+  // leaves timers writing into a disposed component.
+  const timerRef = useRef(null)
+  const aliveRef = useRef(true)
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+      if (timerRef.current) clearTimeout(timerRef.current)
+    }
+  }, [])
 
   // A refusal ("the app owns it") is only meaningful for the state it was raised in.
   useEffect(() => {
@@ -87,17 +99,25 @@ function UnslothChip({ ctx }) {
       .rest('/unload', { method: 'POST' })
       .then(() => {
         // Teardown runs on the server's thread; poll promptly rather than
-        // refetching once and showing a stale "loaded".
+        // refetching once and showing a stale "loaded". The chain is bounded and
+        // cancelled on unmount (see timerRef) so a reload mid-unload cannot keep
+        // firing state updates into a dead component.
         let tries = 0
         const tick = () => {
+          if (!aliveRef.current) return
           tries += 1
           status.refetch()
-          if (tries < 10) setTimeout(tick, 700)
-          else setBusy(false)
+          if (tries < 10) {
+            timerRef.current = setTimeout(tick, 700)
+          } else {
+            timerRef.current = null
+            setBusy(false)
+          }
         }
-        setTimeout(tick, 700)
+        timerRef.current = setTimeout(tick, 700)
       })
       .catch((err) => {
+        if (!aliveRef.current) return
         setBusy(false)
         setNotice(err && err.message ? err.message : 'unload failed')
         status.refetch()

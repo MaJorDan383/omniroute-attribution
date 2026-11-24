@@ -177,7 +177,9 @@ custom`) is the only proof the local server answered.
   which is truthy; flags are coerced through the same tolerance core uses.
 - **Config churn.** The id comparison is set-based and preserves existing order, so a
   turn does not rewrite `config.yaml` when nothing changed.
-- **Concurrency.** Only one start and one sync in flight per process.
+- **Concurrency.** Only one start and one sync in flight per process; the turn trackers are
+  bounded at 128 ids and trimmed under the lock (unbounded before: 500 entries after 500
+  cross-provider turns).
 
 ## Unload on provider switch
 
@@ -210,7 +212,15 @@ recomputed:
 | settings (config parse) | ~2 ms + a second parse from `_studio_home` | ~0.07 ms |
 | API key (`~29 KB .env` re-read) | ~0.4 ms | ~0.07 ms |
 | Studio install lookup | ~7.6 ms | ~0.00 ms |
+| desktop-app probe | **481 ms** (`tasklist` subprocess) | **21 ms** (Toolhelp walk), 0.003 ms cached |
 | **whole hook, healthy + cached** | **~18 ms** | **~0.22 ms** |
+
+The desktop-app probe is a direct `CreateToolhelp32Snapshot` walk rather than a
+`tasklist` subprocess — spawning `tasklist` measured 481 ms here because it enumerates
+every process. The walk runs only off the turn path (inside the unload thread), and the
+dashboard's read-only `/status` memoizes it for 10 s because the chip polls every 5 s.
+`/unload` always re-checks live: it destroys state, so ownership must not come from a
+cache.
 
 Each memo is keyed on the file's `(mtime, size)`, so an edit to `config.yaml` or `.env`
 invalidates it; `_studio_home` uses a 60 s TTL because a moved install is rare.

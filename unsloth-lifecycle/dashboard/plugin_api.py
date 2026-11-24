@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -136,36 +135,86 @@ def _json(url: str, key: str, timeout: float = _PROBE_TIMEOUT) -> Any:
         return None
 
 
-def _desktop_app_pid() -> int:
-    """PID of ``unsloth-studio.exe``, or 0. While it runs, it owns the backend."""
+_TH32CS_SNAPPROCESS = 0x00000002
+_DESKTOP_APP_EXE = "unsloth-studio.exe"
+if os.name == "nt":  # pragma: no cover - platform specific
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+
+    class _PROCESSENTRY32W(_ct.Structure):
+        _fields_ = [
+            ("dwSize", _wt.DWORD),
+            ("cntUsage", _wt.DWORD),
+            ("th32ProcessID", _wt.DWORD),
+            ("th32DefaultHeapID", _ct.POINTER(_ct.c_ulong)),
+            ("th32ModuleID", _wt.DWORD),
+            ("cntThreads", _wt.DWORD),
+            ("th32ParentProcessID", _wt.DWORD),
+            ("pcPriClassBase", _ct.c_long),
+            ("dwFlags", _wt.DWORD),
+            ("szExeFile", _wt.WCHAR * 260),
+        ]
+else:
+    _PROCESSENTRY32W = None  # type: ignore[assignment]
+
+# The chip polls every 5s; a subprocess probe here measured 481 ms per call, so the
+# answer is memoized briefly. Only the read-only display path uses the memo — the
+# destructive /unload route always re-checks live.
+_APP_PID_CACHE: tuple[float, int] | None = None
+_APP_PID_TTL_S = 10.0
+
+
+def _desktop_app_pid(fresh: bool = False) -> int:
+    """PID of ``unsloth-studio.exe``, or 0. While it runs, it owns the backend.
+
+    A Toolhelp snapshot rather than a ``tasklist`` subprocess: shelling out measured
+    481 ms here, which is far too much for something polled every few seconds. Memoized
+    for ``_APP_PID_TTL_S`` unless *fresh*.
+    """
+    global _APP_PID_CACHE
     if os.name != "nt":
         return 0
+    now = time.monotonic()
+    if not fresh and _APP_PID_CACHE is not None and (now - _APP_PID_CACHE[0]) < _APP_PID_TTL_S:
+        return _APP_PID_CACHE[1]
+    found = 0
     try:
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq unsloth-studio.exe", "/NH", "/FO", "CSV"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-        ).stdout
-        for line in out.splitlines():
-            parts = [p.strip('"') for p in line.split('","')]
-            if len(parts) >= 2 and parts[0].lower().startswith("unsloth-studio") and parts[1].isdigit():
-                return int(parts[1])
+        k32 = _ct.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = _wt.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [_wt.DWORD, _wt.DWORD]
+        k32.Process32FirstW.argtypes = [_wt.HANDLE, _ct.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [_wt.HANDLE, _ct.POINTER(_PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [_wt.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if snap and snap != _wt.HANDLE(-1).value:
+            try:
+                entry = _PROCESSENTRY32W()
+                entry.dwSize = _ct.sizeof(_PROCESSENTRY32W)
+                ok = k32.Process32FirstW(snap, _ct.byref(entry))
+                while ok:
+                    if entry.szExeFile.lower() == _DESKTOP_APP_EXE:
+                        found = int(entry.th32ProcessID)
+                        break
+                    ok = k32.Process32NextW(snap, _ct.byref(entry))
+            finally:
+                k32.CloseHandle(snap)
     except Exception:  # health: allow BLE001
-        pass
-    return 0
+        found = 0
+    _APP_PID_CACHE = (now, found)
+    return found
 
 
 def _loaded_models(root: str, key: str) -> list[str]:
     data = _json(f"{root}/api/inference/status", key)
     if not isinstance(data, dict):
         return []
-    out: list[str] = []
-    active = str(data.get("active_model") or "").strip()
-    if active:
-        out.append(active)
-    for mid in data.get("loaded") or []:
-        if isinstance(mid, str) and mid.strip() and mid not in out:
-            out.append(mid)
+    out = [m for m in (data.get("loaded") or []) if isinstance(m, str) and m.strip()]
+    if not out:
+        # ``loaded`` is authoritative; ``active_model`` is only a fallback for a build
+        # that reports it alone (see the agent half).
+        active = str(data.get("active_model") or "").strip()
+        if active:
+            out = [active]
     return out
 
 
@@ -207,7 +256,9 @@ def unload() -> Any:
     root = _api_root(str(settings["base_url"]))
     key = _api_key(str(settings["key_env"]))
 
-    app_pid = _desktop_app_pid()
+    # Fresh, never the display cache: this route destroys state, so the ownership
+    # check must reflect the world right now.
+    app_pid = _desktop_app_pid(fresh=True)
     if app_pid:
         return JSONResponse(
             status_code=409,

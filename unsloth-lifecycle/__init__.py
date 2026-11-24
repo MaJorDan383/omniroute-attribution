@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 9
+MODULE_VERSION = 10
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -82,6 +82,30 @@ _UNLOAD_IN_FLIGHT = False
 _TURN_SAW_UNSLOTH: dict[str, bool] = {}
 _UNLOADED_TURNS: set[str] = set()
 _MAX_TURN_TRACK = 128
+
+# Toolhelp process walk constants. A module-level struct (not a per-call one) so the
+# lookup stays allocation-free; defined only on Windows, where it is used.
+_TH32CS_SNAPPROCESS = 0x00000002
+_DESKTOP_APP_EXE = "unsloth-studio.exe"
+if os.name == "nt":  # pragma: no cover - platform specific
+    import ctypes as _ct
+    from ctypes import wintypes as _wt
+
+    class _PROCESSENTRY32W(_ct.Structure):
+        _fields_ = [
+            ("dwSize", _wt.DWORD),
+            ("cntUsage", _wt.DWORD),
+            ("th32ProcessID", _wt.DWORD),
+            ("th32DefaultHeapID", _ct.POINTER(_ct.c_ulong)),
+            ("th32ModuleID", _wt.DWORD),
+            ("cntThreads", _wt.DWORD),
+            ("th32ParentProcessID", _wt.DWORD),
+            ("pcPriClassBase", _ct.c_long),
+            ("dwFlags", _wt.DWORD),
+            ("szExeFile", _wt.WCHAR * 260),
+        ]
+else:
+    _PROCESSENTRY32W = None  # type: ignore[assignment]
 
 # Negative cache for "port is bound but nothing healthy answers". Without it a foreign
 # process squatting on the port makes EVERY turn pay HEALTH_DEADLINE_S, because nothing
@@ -428,24 +452,45 @@ def _hidden_popen_kwargs() -> dict:
 
 
 def _desktop_app_pid() -> int:
-    """PID of the Unsloth desktop app (``unsloth-studio.exe``), or 0 when it is not running.
+    """PID of ``unsloth-studio.exe``, or 0 when the app is not running.
 
-    Only called on the slow spawn path, and only to decide whether to spawn with desktop
-    parity. ``tasklist`` costs ~80 ms, which is irrelevant there.
+    A direct Toolhelp snapshot, not a ``tasklist`` subprocess: shelling out measured
+    **481 ms** on this host (it enumerates every process), which is far too much for
+    something consulted on a turn. The snapshot walk is a few milliseconds and spawns
+    nothing, so it opens no console and needs no window flags.
+
+    While the app runs it owns the Studio backend, and that is the signal used to avoid
+    unloading a model the app is using.
     """
     if os.name != "nt":
         return 0
     try:
-        out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq unsloth-studio.exe", "/NH", "/FO", "CSV"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-        ).stdout
-        for line in out.splitlines():
-            parts = [p.strip('"') for p in line.split('","')]
-            if len(parts) >= 2 and parts[0].lower().startswith("unsloth-studio"):
-                if parts[1].isdigit():
-                    return int(parts[1])
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if snap == wintypes.HANDLE(-1).value or not snap:
+            return 0
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            found = 0
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if entry.szExeFile.lower() == _DESKTOP_APP_EXE:
+                    found = int(entry.th32ProcessID)
+                    break
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            return found
+        finally:
+            k32.CloseHandle(snap)
     except Exception:  # health: allow BLE001
         logger.debug("unsloth-lifecycle: desktop app probe failed", exc_info=True)
     return 0
@@ -768,10 +813,13 @@ def _unload_loaded_model(base_url: str, key: str) -> int:
     except Exception:  # health: allow BLE001
         return 0
     loaded = [m for m in (data.get("loaded") or []) if isinstance(m, str) and m.strip()]
-    active = str(data.get("active_model") or "").strip()
-    for mid in ([active] if active else []) + loaded:
-        if mid not in loaded:
-            loaded.append(mid)
+    if not loaded:
+        # ``loaded`` is authoritative; ``active_model`` is only a fallback for a build
+        # that reports it alone. Using the UNION made an already-gone active id fail an
+        # unload that had in fact succeeded for the resident model.
+        active = str(data.get("active_model") or "").strip()
+        if active:
+            loaded = [active]
     if not loaded:
         return 0
 
@@ -804,7 +852,13 @@ def _schedule_unload(base_url: str, key: str) -> None:
     def _run() -> None:
         global _UNLOAD_IN_FLIGHT
         try:
-            _unload_loaded_model(base_url, key)
+            # The desktop-app guard lives here, off the turn path. While the app owns
+            # the backend its model is the app's to manage (Studio's own idle timer
+            # covers it), so an automatic unload would interrupt normal use.
+            if _desktop_app_pid():
+                logger.debug("unsloth-lifecycle: desktop app owns the backend; not unloading")
+            else:
+                _unload_loaded_model(base_url, key)
         finally:
             with _STATE_LOCK:
                 _UNLOAD_IN_FLIGHT = False
@@ -817,17 +871,18 @@ def _schedule_unload(base_url: str, key: str) -> None:
         logger.debug("unsloth-lifecycle: could not schedule unload", exc_info=True)
 
 
-def _remember_turn(turn_id: str) -> None:
-    """Track bounded turn state so a fallback mid-turn cannot trigger an unload."""
-    if not turn_id:
-        return
-    with _STATE_LOCK:
-        _TURN_SAW_UNSLOTH.pop(turn_id, None)
-        _UNLOADED_TURNS.discard(turn_id)
-        while len(_TURN_SAW_UNSLOTH) > _MAX_TURN_TRACK:
-            _TURN_SAW_UNSLOTH.pop(next(iter(_TURN_SAW_UNSLOTH)))
-        while len(_UNLOADED_TURNS) > _MAX_TURN_TRACK:
-            _UNLOADED_TURNS.discard(next(iter(_UNLOADED_TURNS)))
+def _trim_turn_track_locked() -> None:
+    """Bound the turn trackers. Caller holds ``_STATE_LOCK``.
+
+    Both structures are keyed by turn id and would otherwise grow for the life of the
+    process — measured 500 entries after 500 cross-provider turns, against a documented
+    bound of 128. Insertion order is iteration order, so dropping the first key drops the
+    oldest.
+    """
+    while len(_TURN_SAW_UNSLOTH) > _MAX_TURN_TRACK:
+        _TURN_SAW_UNSLOTH.pop(next(iter(_TURN_SAW_UNSLOTH)), None)
+    while len(_UNLOADED_TURNS) > _MAX_TURN_TRACK:
+        _UNLOADED_TURNS.discard(next(iter(_UNLOADED_TURNS)))
 
 
 def on_pre_api_request(**kwargs) -> None:
@@ -844,14 +899,14 @@ def on_pre_api_request(**kwargs) -> None:
             # mid-turn fallback (Unsloth failed -> Nous answered) cannot yank the model the
             # same turn is about to retry on. Never touch a desktop-app-owned backend.
             if settings.get("unload_on_switch") is not False and turn_id:
+                fire = False
                 with _STATE_LOCK:
-                    saw = _TURN_SAW_UNSLOTH.get(turn_id, False)
-                    done = turn_id in _UNLOADED_TURNS
-                if not saw and not done:
-                    with _STATE_LOCK:
+                    if not _TURN_SAW_UNSLOTH.get(turn_id, False) and turn_id not in _UNLOADED_TURNS:
                         _UNLOADED_TURNS.add(turn_id)
-                    if not _desktop_app_pid():
-                        _schedule_unload(base_url, key)
+                        fire = True
+                    _trim_turn_track_locked()
+                if fire:
+                    _schedule_unload(base_url, key)
             return
 
         # This turn is using Unsloth: remember it even on retries, then proceed as before.
@@ -859,6 +914,7 @@ def on_pre_api_request(**kwargs) -> None:
             if turn_id:
                 _TURN_SAW_UNSLOTH[turn_id] = True
                 _UNLOADED_TURNS.discard(turn_id)
+            _trim_turn_track_locked()
         if kwargs.get("retry_count") not in (0, None):
             # A retry already has a warm (or known-dead) server; do not pay for the probe.
             return
