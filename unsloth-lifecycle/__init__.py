@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 11
+MODULE_VERSION = 12
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -78,11 +78,17 @@ _START_IN_FLIGHT = False
 _SYNC_IN_FLIGHT = False
 _LOAD_SYNC_DONE = threading.Event()
 _UNLOAD_IN_FLIGHT = False
+# Last autostart outcome, so a failed turn can be explained instead of looking
+# like a silently dead endpoint. Written on the spawn path only.
+_LAST_START_ERROR = ""
+_LAST_START_AT = 0.0
 # turn_id -> True once an Unsloth request was seen for that turn. A fallback chain can
 # issue several pre_api_request calls per turn with different providers; without this the
 # first non-Unsloth fallback would unload a model the same turn is about to use.
 _TURN_SAW_UNSLOTH: dict[str, bool] = {}
-_UNLOADED_TURNS: set[str] = set()
+# dict, not set: trimming must evict OLDEST first. A set iterates arbitrarily, so
+# `next(iter(...))` could drop the turn just added and let it unload twice.
+_UNLOADED_TURNS: dict[str, bool] = {}
 _MAX_TURN_TRACK = 128
 
 # Toolhelp process walk constants. A module-level struct (not a per-call one) so the
@@ -587,7 +593,10 @@ def _spawn_server(home: Path, base_url: str) -> bool:
         subprocess.Popen(argv, **popen_kwargs)
         logger.info("unsloth-lifecycle: started Unsloth Studio API on %s", base_url)
         return True
-    except Exception:  # health: allow BLE001
+    except Exception as exc:  # health: allow BLE001
+        global _LAST_START_ERROR, _LAST_START_AT
+        _LAST_START_ERROR = f"{type(exc).__name__}: {exc}"[:300]
+        _LAST_START_AT = time.monotonic()
         logger.warning("unsloth-lifecycle: failed to start Unsloth Studio", exc_info=True)
         return False
 
@@ -616,6 +625,7 @@ def _ensure_running(base_url: str, key: str) -> bool:
     is the common case, so the expensive path is only entered when something is wrong.
     """
     global _LAST_FAILED_START, _START_IN_FLIGHT, _BOUND_UNHEALTHY_UNTIL
+    global _LAST_START_ERROR, _LAST_START_AT
 
     if _health_ok(base_url, key, PROBE_TIMEOUT_S):
         # Clear the negative cache: the endpoint is healthy again, so a future outage
@@ -682,12 +692,15 @@ def _ensure_running(base_url: str, key: str) -> bool:
         if _health_ok(base_url, key, PROBE_TIMEOUT_S):
             with _STATE_LOCK:
                 _LAST_FAILED_START = 0.0   # a success clears any earlier failure
+            _LAST_START_ERROR = ""
             logger.info("unsloth-lifecycle: Unsloth Studio is up on %s", base_url)
             return True
         time.sleep(0.5)
 
     with _STATE_LOCK:
         _LAST_FAILED_START = time.monotonic()
+    _LAST_START_ERROR = f"started, but /api/health did not answer within {HEALTH_DEADLINE_S:.0f}s"
+    _LAST_START_AT = time.monotonic()
     logger.warning("unsloth-lifecycle: Unsloth did not answer on %s within %ss",
                    base_url, HEALTH_DEADLINE_S)
     return False
@@ -922,7 +935,83 @@ def _trim_turn_track_locked() -> None:
     while len(_TURN_SAW_UNSLOTH) > _MAX_TURN_TRACK:
         _TURN_SAW_UNSLOTH.pop(next(iter(_TURN_SAW_UNSLOTH)), None)
     while len(_UNLOADED_TURNS) > _MAX_TURN_TRACK:
-        _UNLOADED_TURNS.discard(next(iter(_UNLOADED_TURNS)))
+        _UNLOADED_TURNS.pop(next(iter(_UNLOADED_TURNS)), None)
+
+
+def _mentions_endpoint(text: str, root: str) -> bool:
+    """Does a transport error message name this endpoint?
+
+    Real client messages spell it ``host='127.0.0.1', port=8888`` (httpx) or as a bare URL,
+    so testing only for the contiguous ``host:port`` misses the common case and the hook
+    would silently never fire. Accept the root URL, or host and port appearing together.
+    """
+    if not text or not root:
+        return False
+    if root in text:
+        return True
+    try:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(root)
+        host = (parsed.hostname or "").lower()
+        port = str(parsed.port or "")
+    except Exception:  # health: allow BLE001
+        return False
+    low = text.lower()
+    return bool(host) and bool(port) and host in low and port in low
+
+
+_TRANSPORT_MARKERS = ("ConnectionError", "ConnectionRefused", "ConnectError",
+                      "APIConnectionError", "Timeout", "URLError", "OSError",
+                      "NewConnectionError", "RemoteDisconnected", "ConnectTimeout")
+
+
+def on_transform_api_error_classification(**kwargs):
+    """Explain a failed local Unsloth call instead of a bare connection error.
+
+    The core classifier maps transport failures to ``timeout`` (``_V_TIMEOUT``, which
+    carries no hint overrides), so returning that same reason cannot change recovery
+    behaviour — this only adds an actionable message.
+
+    Declines unless the failure is transport-level AND its message names this plugin's
+    endpoint. Two guards matter here: this hook REPLACES the built-in verdict rather than
+    decorating it, and it is consult-first across all plugins, so a wrong guess for
+    someone else's provider would silently change their retry behaviour.
+    """
+    try:
+        if kwargs.get("status_code"):
+            return None                      # never override an HTTP-level verdict
+
+        error = kwargs.get("error")
+        error_type = str(kwargs.get("error_type") or "")
+        message = str(kwargs.get("error_message") or "")
+        transport = isinstance(error, (ConnectionError, TimeoutError, OSError)) or any(
+            marker in error_type for marker in _TRANSPORT_MARKERS)
+        if not transport:
+            return None
+
+        settings = _settings()
+        root = _api_root(str(settings.get("base_url") or DEFAULT_BASE_URL))
+        if not _mentions_endpoint(message, root):
+            return None                      # not our endpoint: stay out of the way
+        host_port = root.split("://", 1)[-1]
+
+        if settings.get("autostart") is False:
+            why = "autostart is disabled (plugins.entries.unsloth-lifecycle.settings.autostart)"
+        elif _LAST_START_ERROR and (time.monotonic() - _LAST_START_AT) < 600:
+            why = f"the last start attempt failed: {_LAST_START_ERROR}"
+        else:
+            why = "it is not running and did not start"
+
+        return {
+            "reason": "timeout",             # mirrors the built-in transport verdict
+            "retryable": True,
+            "message": (f"Unsloth backend at {host_port} is unreachable — {why}. "
+                        f"Start Unsloth Studio, or use the Unsloth statusbar chip to check it."),
+        }
+    except Exception:  # health: allow BLE001 -- classification hooks must never raise
+        logger.debug("unsloth-lifecycle: error classification declined", exc_info=True)
+        return None
 
 
 def on_pre_api_request(**kwargs) -> None:
@@ -942,7 +1031,7 @@ def on_pre_api_request(**kwargs) -> None:
                 fire = False
                 with _STATE_LOCK:
                     if not _TURN_SAW_UNSLOTH.get(turn_id, False) and turn_id not in _UNLOADED_TURNS:
-                        _UNLOADED_TURNS.add(turn_id)
+                        _UNLOADED_TURNS[turn_id] = True
                         fire = True
                     _trim_turn_track_locked()
                 if fire:
@@ -953,7 +1042,7 @@ def on_pre_api_request(**kwargs) -> None:
         with _STATE_LOCK:
             if turn_id:
                 _TURN_SAW_UNSLOTH[turn_id] = True
-                _UNLOADED_TURNS.discard(turn_id)
+                _UNLOADED_TURNS.pop(turn_id, None)
             _trim_turn_track_locked()
         if kwargs.get("retry_count") not in (0, None):
             # A retry already has a warm (or known-dead) server; do not pay for the probe.
@@ -1027,6 +1116,8 @@ def _background_initial_sync() -> None:
 def register(ctx) -> None:
     """Register the hook and kick the one-shot catalog sync."""
     ctx.register_hook("pre_api_request", on_pre_api_request)
+    ctx.register_hook("transform_api_error_classification",
+                        on_transform_api_error_classification)
     try:
         threading.Thread(target=_background_initial_sync, name="unsloth-lifecycle-sync",
                          daemon=True).start()

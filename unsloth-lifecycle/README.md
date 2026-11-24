@@ -94,7 +94,41 @@ unsloth-lifecycle/
   desktop/plugin.js      statusbar chip (copied to desktop-plugins/ by the shell)
   dashboard/plugin_api.py  /status, /unload, /settings
   dashboard/manifest.json  api wiring; tab.hidden because the UI is the chip, not a tab
+  tests_regress.py       regression suite (safe against a live install)
 ```
+
+## Failing loudly
+
+A dead backend used to surface as a bare *connection refused*. The plugin registers
+`transform_api_error_classification` and, when a transport-level failure names this
+endpoint, attaches an actionable message: whether autostart is disabled, the last start
+failure (if it happened in the last 10 minutes), and where to look. Two guards make that
+safe — the hook **replaces** the built-in verdict rather than decorating it, so it:
+
+- declines unless `status_code` is falsy (never overrides an HTTP verdict) and the error is
+  transport-level, and
+- declines unless the message actually names this endpoint, matching either the root URL or
+  `host` and `port` together (real clients spell it `host='127.0.0.1', port=8888`, not
+  `127.0.0.1:8888`).
+
+It returns `reason: "timeout"`, which is exactly what core's transport verdict already is
+(`_V_TIMEOUT`, with no hint overrides), so recovery behaviour is unchanged.
+
+## Tests
+
+```bash
+cd "$HERMES_HOME/plugins/unsloth-lifecycle"
+python tests_regress.py          # 77 checks, exit 1 on any failure
+```
+
+`tests_regress.py` covers the parsers, URL/endpoint resolution, provider matching, the
+turn-tracker bound, the fallback guard, the app-ownership guard, every decline path of the
+classification hook, the dashboard routes (with I/O stubbed), and package wiring. It never
+starts, stops or unloads a real model, so it is safe to run against a live Hermes.
+
+It already earned its keep: it caught the unload tracker trimming from a `set` (arbitrary
+eviction, so a turn could unload twice) and the endpoint match above, which never fired on
+real httpx error strings.
 
 ## Verification
 

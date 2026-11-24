@@ -1,0 +1,337 @@
+"""Regression suite for the unsloth-lifecycle plugin.
+
+Run:  python tests_regress.py      (HERMES_HOME must be set)
+
+Kept inside the plugin rather than in $TMPDIR: the scratch cleaner prunes idle files
+after 24 h, and this suite is what catches the lifecycle regressions it asserts —
+turn-tracker bounds, the fallback guard, parser strictness, and the classification
+hook's decline paths.
+
+Nothing here starts, stops or unloads a real model. Network and process probes are
+stubbed, so the suite is safe to run against a live Hermes: every case is either a
+pure function or a route driven with mocked I/O.
+"""
+import importlib.util
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+HOME = Path(os.environ["HERMES_HOME"])
+sys.path.insert(0, str(HOME / "hermes-agent"))
+PLUGIN = Path(__file__).resolve().parent
+
+fails = []
+
+
+def check(name, cond, detail=""):
+    if not cond:
+        fails.append(name)
+    print(f"  {'PASS' if cond else 'FAIL'}  {name}" + (f"  [{detail}]" if detail else ""))
+
+
+def _load(mod_name, path):
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# plugin_api imports FastAPI at module import time: the dashboard process has it, but a
+# plain `python tests_regress.py` may not. Stub only the two names the module uses so the
+# routes are exercisable with any interpreter.
+try:
+    import fastapi  # noqa: F401
+except ModuleNotFoundError:
+    import types
+
+    _fa = types.ModuleType("fastapi")
+
+    class _APIRouter:
+        def get(self, *a, **k):
+            return lambda fn: fn
+
+        def post(self, *a, **k):
+            return lambda fn: fn
+
+    _fa.APIRouter = _APIRouter
+    sys.modules["fastapi"] = _fa
+
+    _resp = types.ModuleType("fastapi.responses")
+
+    class _JSONResponse:
+        def __init__(self, status_code=200, content=None):
+            self.status_code = status_code
+            self.content = content or {}
+
+        def get(self, key, default=None):
+            return self.content.get(key, default)
+
+    _resp.JSONResponse = _JSONResponse
+    sys.modules["fastapi.responses"] = _resp
+
+ul = _load("ul_reg", PLUGIN / "__init__.py")
+api = _load("ul_reg_api", PLUGIN / "dashboard" / "plugin_api.py")
+
+TARGET = "http://127.0.0.1:8888"
+TARGET_V1 = TARGET + "/v1"
+
+print("== declared model ids parse strictly ==")
+# A `models:` list can carry nulls and bare numbers: str() on those invented ids like
+# "None" and "7", which were then written back into config.yaml as real models.
+check("null id dropped",
+      ul._declared_ids({"providers": {"u": {"models": [{"id": None}]}}}, "u") == [])
+check("numeric id dropped",
+      ul._declared_ids({"providers": {"u": {"models": [{"id": 7}]}}}, "u") == [])
+check("bare number entry does not raise",
+      ul._declared_ids({"providers": {"u": {"models": [None, 5, "ok"]}}}, "u") == ["ok"])
+check("dict keys that are not strings dropped",
+      ul._declared_ids({"providers": {"u": {"models": {None: {}, 1: {}, "a": {}}}}}, "u") == ["a"])
+check("comma string splits on commas, not characters",
+      ul._declared_ids({"providers": {"u": {"models": " a, ,b "}}}, "u") == ["a", "b"])
+check("empty list", ul._declared_ids({"providers": {"u": {"models": []}}}, "u") == [])
+check("null models", ul._declared_ids({"providers": {"u": {"models": None}}}, "u") == [])
+check("null provider block", ul._declared_ids({"providers": {"u": None}}, "u") == [])
+check("missing providers", ul._declared_ids({}, "u") == [])
+check("dict shape preserves order",
+      ul._declared_ids({"providers": {"u": {"models": {"x": {}, "y": {}}}}}, "u") == ["x", "y"])
+
+print("\n== boolean settings arrive as strings ==")
+for raw, want in (("false", False), ("0", False), ("no", False), ("off", False),
+                  ("true", True), ("1", True), ("yes", True), ("", True)):
+    check(f"_as_bool({raw!r}) -> {want}", ul._as_bool(raw, default=True) is want)
+check("real bools pass through",
+      ul._as_bool(False, default=True) is False and ul._as_bool(True, default=False) is True)
+check("None takes the default", ul._as_bool(None, default=False) is False)
+
+print("\n== control routes live on the URL root, not /v1 ==")
+# A provider base_url is the inference endpoint (http://host:8888/v1); /api/health hangs
+# off the root. Naive concatenation yields /v1/api/health, which 404s forever.
+check("strips /v1", ul._api_root("http://127.0.0.1:8888/v1") == TARGET)
+check("strips /v1/chat/completions",
+      ul._api_root("http://127.0.0.1:8888/v1/chat/completions") == TARGET)
+check("trailing slash tolerated", ul._api_root("http://127.0.0.1:8888/v1/") == TARGET)
+check("keeps a path prefix", ul._api_root("http://host:8888/proxy/v1") == "http://host:8888/proxy")
+check("dashboard half agrees",
+      api._api_root("http://127.0.0.1:8888/v1") == ul._api_root("http://127.0.0.1:8888/v1"))
+
+check("root keeps the scheme default port",
+      ul._host_port("https://gw.example.com/studio/v1", want_root=True)[2]
+      == "https://gw.example.com/studio")
+check("host/port pair for spawn", ul._host_port("http://127.0.0.1:8888/v1") == ("127.0.0.1", 8888))
+check("port defaults to 8888 when absent",
+      ul._host_port("http://127.0.0.1/v1")[1] == 8888)
+
+print("\n== the request belongs to Unsloth ==")
+check("slug match", ul._provider_matches("unsloth", "https://anywhere/v1", "unsloth", TARGET))
+check("slug is case-insensitive",
+      ul._provider_matches("UNSLOTH", None, "unsloth", TARGET))
+check("custom row on the same endpoint matches",
+      ul._provider_matches("custom", TARGET_V1, "unsloth", TARGET))
+# localhost / 127.0.0.1 / ::1 are one endpoint; comparing hostname strings disabled
+# autostart for a custom row spelled the other way.
+check("localhost matches 127.0.0.1",
+      ul._provider_matches("custom", "http://localhost:8888/v1", "unsloth", TARGET))
+check("ipv6 loopback matches",
+      ul._provider_matches("custom", "http://[::1]:8888/v1", "unsloth", TARGET))
+check("wrong port does not match",
+      not ul._provider_matches("custom", "http://127.0.0.1:9999/v1", "unsloth", TARGET))
+check("a remote provider does not match",
+      not ul._provider_matches("custom", "https://api.commandcode.ai/provider/v1",
+                               "unsloth", TARGET))
+check("missing url does not match", not ul._provider_matches("custom", None, "unsloth", TARGET))
+check("empty provider and url", not ul._provider_matches("", "", "unsloth", TARGET))
+
+print("\n== one unload per turn, bounded trackers ==")
+# Stub the side effects: this section is about bookkeeping, not HTTP.
+scheduled = []
+probes = []
+_orig_schedule, _orig_probe = ul._schedule_unload, ul._desktop_app_pid
+_orig_unload = ul._unload_loaded_model
+ul._schedule_unload = lambda *a, **k: scheduled.append(1)
+ul._desktop_app_pid = lambda *a, **k: (probes.append(1), 0)[1]
+ul._TURN_SAW_UNSLOTH.clear()
+ul._UNLOADED_TURNS.clear()
+
+OTHER = ("commandcode", "https://api.commandcode.ai/provider/v1")
+for i in range(300):
+    ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id=f"t{i}", retry_count=0)
+
+check("one unload scheduled per distinct turn", len(scheduled) == 300, f"{len(scheduled)}")
+check("trackers stay bounded at 128", len(ul._UNLOADED_TURNS) == ul._MAX_TURN_TRACK,
+      f"{len(ul._UNLOADED_TURNS)} vs {ul._MAX_TURN_TRACK}")
+# The desktop-app probe costs a process-table walk; it belongs in the background
+# thread, not on every cross-provider turn.
+check("no process probe on the turn path", len(probes) == 0, f"{len(probes)} probes")
+
+scheduled.clear()
+ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="tB", retry_count=0)
+ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="tB", retry_count=1)
+check("repeat call in one turn does not re-unload", len(scheduled) == 1, f"{len(scheduled)}")
+
+scheduled.clear()
+ul._TURN_SAW_UNSLOTH["tA"] = True
+ul.on_pre_api_request(provider="nous", base_url="https://api.nousresearch.com",
+                      turn_id="tA", retry_count=0)
+# A mid-turn fallback (Unsloth failed, Nous answered) must not yank the model the same
+# turn may still retry on Unsloth.
+check("same-turn fallback does not unload", len(scheduled) == 0, f"{len(scheduled)}")
+
+scheduled.clear()
+ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="", retry_count=0)
+check("turn without an id is skipped", len(scheduled) == 0)
+
+print("\n== the desktop-app guard runs in the background thread ==")
+# Restore the real scheduler here: this section exercises the thread it spawns, so the
+# bookkeeping stub above must be gone first.
+ul._schedule_unload = _orig_schedule
+probe_calls, unload_calls = [], []
+ul._desktop_app_pid = lambda *a, **k: (probe_calls.append(1), 12345)[1]
+ul._unload_loaded_model = lambda *a, **k: unload_calls.append(1)
+ul._UNLOAD_IN_FLIGHT = False
+ul._schedule_unload(TARGET_V1, "")
+for _ in range(100):
+    if not ul._UNLOAD_IN_FLIGHT:
+        break
+    time.sleep(0.02)
+check("app owns it -> no unload", unload_calls == [] and len(probe_calls) == 1,
+      f"probes={len(probe_calls)} unloads={len(unload_calls)}")
+
+probe_calls.clear(), unload_calls.clear()
+ul._desktop_app_pid = lambda *a, **k: (probe_calls.append(1), 0)[1]
+ul._UNLOAD_IN_FLIGHT = False
+ul._schedule_unload(TARGET_V1, "")
+for _ in range(100):
+    if not ul._UNLOAD_IN_FLIGHT:
+        break
+    time.sleep(0.02)
+check("app gone -> unloads", len(unload_calls) == 1, f"{len(unload_calls)}")
+
+ul._desktop_app_pid = _orig_probe
+ul._unload_loaded_model = _orig_unload
+
+print("\n== classification hook explains failures, never hijacks them ==")
+# This hook REPLACES the built-in verdict rather than decorating it, so over-firing
+# would silently change another provider's retry behaviour. Every decline path below is
+# load-bearing.
+classify = ul.on_transform_api_error_classification
+conn = (f"HTTPConnectionPool(host='127.0.0.1', port=8888): Max retries exceeded with url: "
+        f"/v1/chat/completions (Caused by NewConnectionError: refused)")
+
+ul._LAST_START_ERROR = ""
+ul._LAST_START_AT = 0.0
+
+check("HTTP status is never overridden",
+      classify(status_code=500, error_type="HTTPStatusError", error_message=conn) is None)
+check("4xx is never overridden",
+      classify(status_code=404, error_type="NotFound", error_message=conn) is None)
+check("non-transport error declines",
+      classify(status_code=None, error_type="ValueError", error_message="bad json " + TARGET) is None)
+check("another provider's endpoint declines",
+      classify(status_code=None, error_type="ConnectionError",
+               error_message="refused https://api.commandcode.ai/provider/v1") is None)
+check("transport error with no endpoint in the message declines",
+      classify(status_code=None, error_type="ConnectionError", error_message="connection refused") is None)
+check("empty call declines", classify() is None)
+check("junk call declines without raising",
+      classify(status_code="x", error=object(), error_type=None, error_message=None) is None)
+
+got = classify(status_code=None, error_type="ConnectionError", error_message=conn,
+               error=ConnectionRefusedError(10061, "refused"))
+check("transport error on our endpoint classifies", isinstance(got, dict))
+# "timeout" is exactly what the built-in transport verdict yields (_V_TIMEOUT, no hint
+# overrides), so this only adds a message.
+check("reason mirrors the built-in verdict", got and got.get("reason") == "timeout")
+check("marks the call retryable", got and got.get("retryable") is True)
+check("message names the endpoint", got and "127.0.0.1:8888" in got.get("message", ""))
+check("message respects the 500-char cap", got and len(got.get("message", "")) <= 500)
+
+ul._LAST_START_ERROR = "ImportError: pydantic_core mismatch"
+ul._LAST_START_AT = time.monotonic()
+got2 = classify(status_code=None, error_type="ConnectionError", error_message=conn)
+check("recent start failure is surfaced",
+      got2 and "pydantic_core" in got2.get("message", ""))
+
+ul._LAST_START_AT = time.monotonic() - 3600
+got3 = classify(status_code=None, error_type="ConnectionError", error_message=conn)
+check("stale start failure is not repeated",
+      got3 and "pydantic_core" not in got3.get("message", ""))
+ul._LAST_START_ERROR = ""
+ul._LAST_START_AT = 0.0
+
+print("\n== dashboard routes (mocked I/O) ==")
+# /api/plugins/* is gated by a short-lived native ticket, so plain HTTP cannot be used
+# here; the route functions are driven directly with their I/O stubbed instead.
+_orig_json, _orig_pid = api._json, api._desktop_app_pid
+
+
+def fake_json(url, key, timeout=2.5):
+    if url.endswith("/api/health"):
+        return {"status": "healthy"}
+    if url.endswith("/api/inference/status"):
+        return {"loaded": ["a/b-GGUF"], "active_model": "a/b-GGUF"}
+    return None
+
+
+api._json = fake_json
+api._desktop_app_pid = lambda *a, **k: 0
+st = api.status()
+check("status reports the backend up", st["server_up"] is True)
+check("status lists the resident model", st["loaded"] == ["a/b-GGUF"])
+check("status offers unload", st["can_unload"] is True)
+check("status is shaped for the chip",
+      {"ok", "server_up", "loaded", "model", "can_unload", "app_owned",
+       "unload_on_switch"} <= set(st))
+
+# The app owning the backend must disable the action AND refuse the route.
+api._desktop_app_pid = lambda *a, **k: 4321
+st2 = api.status()
+check("app-owned hides the action", st2["app_owned"] is True and st2["can_unload"] is False)
+refusal = api.unload()
+check("unload refuses with 409 while the app owns it", getattr(refusal, "status_code", None) == 409)
+
+api._desktop_app_pid = lambda *a, **k: 0
+api._json = lambda url, key, timeout=2.5: (
+    {"status": "healthy"} if url.endswith("/api/health") else {"loaded": []})
+noop = api.unload()
+check("unload with nothing resident is a clean no-op",
+      noop.get("ok") is True and noop.get("unloaded") == [])
+
+check("bad settings payload is a 400, not a 500",
+      getattr(api.settings_write({}), "status_code", None) == 400)
+
+# `loaded` is authoritative; `active_model` alone is only a fallback.
+api._json = lambda url, key, timeout=2.5: {"loaded": ["resident"], "active_model": "stale"}
+check("loaded wins over active_model", api._loaded_models(TARGET, "") == ["resident"])
+api._json = lambda url, key, timeout=2.5: {"loaded": [], "active_model": "only"}
+check("active_model is the fallback", api._loaded_models(TARGET, "") == ["only"])
+api._json = lambda url, key, timeout=2.5: {"loaded": [], "active_model": None}
+check("nothing resident yields nothing", api._loaded_models(TARGET, "") == [])
+
+api._json, api._desktop_app_pid = _orig_json, _orig_pid
+
+print("\n== package wiring ==")
+manifest = json.loads((PLUGIN / "dashboard" / "manifest.json").read_text(encoding="utf-8-sig"))
+check("dashboard manifest declares an api", bool(manifest.get("api")))
+check("dashboard manifest id matches the plugin folder",
+      manifest.get("name") == PLUGIN.name, f"{manifest.get('name')} vs {PLUGIN.name}")
+# A tab would point at a dist/index.js this plugin does not build.
+check("dashboard tab is hidden", manifest.get("tab", {}).get("hidden") is True)
+check("desktop half exists", (PLUGIN / "desktop" / "plugin.js").is_file())
+check("desktop half registers a statusbar chip",
+      "statusBar.right" in (PLUGIN / "desktop" / "plugin.js").read_text(encoding="utf-8"))
+
+yaml_text = (PLUGIN / "plugin.yaml").read_text(encoding="utf-8")
+check("manifest declares both hooks",
+      "pre_api_request" in yaml_text and "transform_api_error_classification" in yaml_text)
+check("the error hook is actually registered",
+      "transform_api_error_classification" in
+      (PLUGIN / "__init__.py").read_text(encoding="utf-8"))
+
+print()
+if fails:
+    print("FAILURES:", fails)
+    sys.exit(1)
+print("PASS no regressions")
