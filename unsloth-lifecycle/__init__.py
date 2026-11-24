@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 7
+MODULE_VERSION = 8
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -63,6 +63,7 @@ HEALTH_DEADLINE_S = 14.0
 # wait for a cold server. An 8s turn-sized budget made the first sync after every cold
 # start time out (cold ``/v1/models`` measured 43s) and left the picker stale.
 SYNC_CATALOG_TIMEOUT_S = 60.0
+UNLOAD_TIMEOUT_S = 90.0          # a 24B teardown can take tens of seconds
 PROBE_TIMEOUT_S = 2.5
 
 # After a failed start, do not try again for this long (a broken install must not spawn
@@ -74,6 +75,13 @@ _LAST_FAILED_START = 0.0
 _START_IN_FLIGHT = False
 _SYNC_IN_FLIGHT = False
 _LOAD_SYNC_DONE = threading.Event()
+_UNLOAD_IN_FLIGHT = False
+# turn_id -> True once an Unsloth request was seen for that turn. A fallback chain can
+# issue several pre_api_request calls per turn with different providers; without this the
+# first non-Unsloth fallback would unload a model the same turn is about to use.
+_TURN_SAW_UNSLOTH: dict[str, bool] = {}
+_UNLOADED_TURNS: set[str] = set()
+_MAX_TURN_TRACK = 128
 
 # Negative cache for "port is bound but nothing healthy answers". Without it a foreign
 # process squatting on the port makes EVERY turn pay HEALTH_DEADLINE_S, because nothing
@@ -131,6 +139,7 @@ def _read_settings() -> dict:
         "key_env": DEFAULT_KEY_ENV,
         "autostart": True,
         "sync_models": True,
+        "unload_on_switch": True,
         "studio_home": "",
     }
     try:
@@ -147,7 +156,7 @@ def _read_settings() -> dict:
         # strings "true"/"false"/"no"/"0" — exactly the shapes core's own `_discover_flag`
         # tolerates. Coerce here: the call sites test `is not False`, so the string
         # "false" would otherwise be truthy and quietly keep autostart on.
-        for flag in ("autostart", "sync_models"):
+        for flag in ("autostart", "sync_models", "unload_on_switch"):
             out[flag] = _as_bool(out[flag], default=True)
         # The provider block is the source of truth for the endpoint when the plugin
         # setting was left default: a user who repointed providers.unsloth should not
@@ -740,19 +749,119 @@ def _provider_matches(provider: str | None, base_url: str | None, target: str, t
         return False
 
 
+def _unload_loaded_model(base_url: str, key: str) -> int:
+    """Unload whatever model the headless Studio is currently serving. Returns count.
+
+    Only ever called when the desktop app is **not** running: when the app owns the
+    backend, yanking its model away would interfere with normal Unsloth use, and Studio's
+    own 900s idle timer already handles that case. With a headless backend, the only
+    reason a model is resident is Hermes, so unloading on provider switch frees VRAM.
+
+    Studio's route is ``POST /api/inference/unload`` with ``{"model_path": id}``; ``id``
+    comes from ``GET /api/inference/status`` (``loaded`` / ``active_model``).
+    """
+    status, body = _get(f"{_api_root(base_url)}/api/inference/status", key, PROBE_TIMEOUT_S)
+    if status != 200 or not body:
+        return 0
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:  # health: allow BLE001
+        return 0
+    loaded = [m for m in (data.get("loaded") or []) if isinstance(m, str) and m.strip()]
+    active = str(data.get("active_model") or "").strip()
+    for mid in ([active] if active else []) + loaded:
+        if mid not in loaded:
+            loaded.append(mid)
+    if not loaded:
+        return 0
+
+    freed = 0
+    for mid in dict.fromkeys(loaded):
+        payload = json.dumps({"model_path": mid}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{_api_root(base_url)}/api/inference/unload", data=payload, method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"})
+        if key:
+            req.add_header("Authorization", f"Bearer {key}")
+        try:
+            with urllib.request.urlopen(req, timeout=UNLOAD_TIMEOUT_S) as resp:
+                if resp.status == 200:
+                    freed += 1
+                    logger.info("unsloth-lifecycle: unloaded %r after provider switch", mid)
+        except Exception:  # health: allow BLE001 — never let cleanup break anything
+            logger.debug("unsloth-lifecycle: unload of %r failed", mid, exc_info=True)
+    return freed
+
+
+def _schedule_unload(base_url: str, key: str) -> None:
+    """Coalesced background unload, off the turn path."""
+    global _UNLOAD_IN_FLIGHT
+    with _STATE_LOCK:
+        if _UNLOAD_IN_FLIGHT:
+            return
+        _UNLOAD_IN_FLIGHT = True
+
+    def _run() -> None:
+        global _UNLOAD_IN_FLIGHT
+        try:
+            _unload_loaded_model(base_url, key)
+        finally:
+            with _STATE_LOCK:
+                _UNLOAD_IN_FLIGHT = False
+
+    try:
+        threading.Thread(target=_run, name="unsloth-lifecycle-unload", daemon=True).start()
+    except Exception:  # health: allow BLE001
+        with _STATE_LOCK:
+            _UNLOAD_IN_FLIGHT = False
+        logger.debug("unsloth-lifecycle: could not schedule unload", exc_info=True)
+
+
+def _remember_turn(turn_id: str) -> None:
+    """Track bounded turn state so a fallback mid-turn cannot trigger an unload."""
+    if not turn_id:
+        return
+    with _STATE_LOCK:
+        _TURN_SAW_UNSLOTH.pop(turn_id, None)
+        _UNLOADED_TURNS.discard(turn_id)
+        while len(_TURN_SAW_UNSLOTH) > _MAX_TURN_TRACK:
+            _TURN_SAW_UNSLOTH.pop(next(iter(_TURN_SAW_UNSLOTH)))
+        while len(_UNLOADED_TURNS) > _MAX_TURN_TRACK:
+            _UNLOADED_TURNS.discard(next(iter(_UNLOADED_TURNS)))
+
+
 def on_pre_api_request(**kwargs) -> None:
-    """Start Unsloth (if needed) before the call goes out; refresh the catalog in background."""
+    """Start Unsloth (if needed) before the call; unload it once the user moves away."""
     try:
         settings = _settings()
         provider = str(settings.get("provider") or DEFAULT_PROVIDER)
         base_url = str(settings.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        turn_id = str(kwargs.get("turn_id") or "")
+        key = _api_key(str(settings.get("key_env") or DEFAULT_KEY_ENV))
+
         if not _provider_matches(kwargs.get("provider"), kwargs.get("base_url"), provider, base_url):
+            # A turn on another provider. Unload only if THIS turn never used Unsloth, so a
+            # mid-turn fallback (Unsloth failed -> Nous answered) cannot yank the model the
+            # same turn is about to retry on. Never touch a desktop-app-owned backend.
+            if settings.get("unload_on_switch") is not False and turn_id:
+                with _STATE_LOCK:
+                    saw = _TURN_SAW_UNSLOTH.get(turn_id, False)
+                    done = turn_id in _UNLOADED_TURNS
+                if not saw and not done:
+                    with _STATE_LOCK:
+                        _UNLOADED_TURNS.add(turn_id)
+                    if not _desktop_app_pid():
+                        _schedule_unload(base_url, key)
             return
+
+        # This turn is using Unsloth: remember it even on retries, then proceed as before.
+        with _STATE_LOCK:
+            if turn_id:
+                _TURN_SAW_UNSLOTH[turn_id] = True
+                _UNLOADED_TURNS.discard(turn_id)
         if kwargs.get("retry_count") not in (0, None):
             # A retry already has a warm (or known-dead) server; do not pay for the probe.
             return
-
-        key = _api_key(str(settings.get("key_env") or DEFAULT_KEY_ENV))
 
         if settings.get("autostart") is not False:
             if not _ensure_running(base_url, key):

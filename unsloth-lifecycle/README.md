@@ -61,6 +61,7 @@ All optional, under `plugins.entries.unsloth-lifecycle.settings`:
 | `key_env` | from that block | Env var holding the Studio API key |
 | `autostart` | `true` | Start the server on demand |
 | `sync_models` | `true` | Keep `models:` in sync with the served catalog |
+| `unload_on_switch` | `true` | Unload the Studio model when a turn runs on another provider |
 | `studio_home` | auto-detected | A non-default Studio install path |
 
 ## Verification
@@ -145,6 +146,27 @@ custom`) is the only proof the local server answered.
 - **Config churn.** The id comparison is set-based and preserves existing order, so a
   turn does not rewrite `config.yaml` when nothing changed.
 - **Concurrency.** Only one start and one sync in flight per process.
+
+## Unload on provider switch
+
+There is no `on_model_switch` hook in Hermes, but `pre_api_request` carries both the
+active `provider` and a `turn_id` on every call. That is enough:
+
+- A turn that **never** touched Unsloth and is being served by another provider triggers
+  a background `POST /api/inference/unload` for whatever Studio has resident.
+- A turn that **did** use Unsloth — including a mid-turn fallback where Unsloth failed and
+  another provider answered — never unloads. Without that guard, the first fallback would
+  yank the model out from under the same turn.
+- At most one unload per turn, coalesced, off the turn path.
+- **Never unloads a desktop-app-owned backend.** When the app is running it owns both the
+  server and its model; Studio's own 900 s idle timer handles that case, and yanking the
+  model would interfere with normal Unsloth use. Only a headless, Hermes-owned backend is
+  unloaded. Set `unload_on_switch: false` to disable entirely.
+
+Measured end to end: after switching a turn to `commandcode`, the model was unloaded and
+VRAM dropped from **21,708 MiB to 2,389 MiB**, with the plugin logging the unload. A direct
+call to `POST /api/inference/unload {"model_path": id}` took the same server from 21,184 to
+2,087 MiB, confirming the API itself frees the memory rather than just clearing state.
 
 ## Performance
 
