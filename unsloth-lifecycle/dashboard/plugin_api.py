@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -37,7 +38,9 @@ _PLUGIN_ID = "unsloth-lifecycle"
 _DEFAULT_BASE_URL = "http://127.0.0.1:8888"
 _DEFAULT_KEY_ENV = "HERMES_CUSTOM_UNSLOTH_API_KEY"
 _PROBE_TIMEOUT = 2.5
-_UNLOAD_TIMEOUT = 90.0
+# Studio documents a 160s teardown for a 600 GB GGUF; a shorter cap would report a
+# failure while the unload was still progressing.
+_UNLOAD_TIMEOUT = 200.0
 
 
 # ── config / endpoint resolution ────────────────────────────────────────────
@@ -164,20 +167,28 @@ _APP_PID_CACHE: tuple[float, int] | None = None
 _APP_PID_TTL_S = 10.0
 
 
-def _desktop_app_pid(fresh: bool = False) -> int:
-    """PID of ``unsloth-studio.exe``, or 0. While it runs, it owns the backend.
+def _probe_app_pid() -> int:
+    """One live process-table read for ``unsloth-studio``. 0 when it is not running.
 
-    A Toolhelp snapshot rather than a ``tasklist`` subprocess: shelling out measured
-    481 ms here, which is far too much for something polled every few seconds. Memoized
-    for ``_APP_PID_TTL_S`` unless *fresh*.
+    Windows uses a Toolhelp snapshot; a ``tasklist`` subprocess measured 481 ms here,
+    which is far too much for something polled every few seconds. Other platforms get a
+    single ``ps`` pass so the ownership guard does not silently vanish where the plugin
+    also claims support.
     """
-    global _APP_PID_CACHE
     if os.name != "nt":
+        try:
+            out = subprocess.run(["ps", "-A", "-o", "pid=,comm="],
+                                 capture_output=True, text=True, timeout=10).stdout
+            for line in out.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) != 2 or not parts[0].isdigit():
+                    continue
+                name = parts[1].strip().rsplit("/", 1)[-1].lower()
+                if name in (_DESKTOP_APP_EXE, "unsloth-studio"):
+                    return int(parts[0])
+        except Exception:  # health: allow BLE001
+            return 0
         return 0
-    now = time.monotonic()
-    if not fresh and _APP_PID_CACHE is not None and (now - _APP_PID_CACHE[0]) < _APP_PID_TTL_S:
-        return _APP_PID_CACHE[1]
-    found = 0
     try:
         k32 = _ct.WinDLL("kernel32", use_last_error=True)
         k32.CreateToolhelp32Snapshot.restype = _wt.HANDLE
@@ -186,20 +197,33 @@ def _desktop_app_pid(fresh: bool = False) -> int:
         k32.Process32NextW.argtypes = [_wt.HANDLE, _ct.POINTER(_PROCESSENTRY32W)]
         k32.CloseHandle.argtypes = [_wt.HANDLE]
         snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
-        if snap and snap != _wt.HANDLE(-1).value:
-            try:
-                entry = _PROCESSENTRY32W()
-                entry.dwSize = _ct.sizeof(_PROCESSENTRY32W)
-                ok = k32.Process32FirstW(snap, _ct.byref(entry))
-                while ok:
-                    if entry.szExeFile.lower() == _DESKTOP_APP_EXE:
-                        found = int(entry.th32ProcessID)
-                        break
-                    ok = k32.Process32NextW(snap, _ct.byref(entry))
-            finally:
-                k32.CloseHandle(snap)
+        if not snap or snap == _wt.HANDLE(-1).value:
+            return 0
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = _ct.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, _ct.byref(entry))
+            while ok:
+                if entry.szExeFile.lower() == _DESKTOP_APP_EXE:
+                    return int(entry.th32ProcessID)
+                ok = k32.Process32NextW(snap, _ct.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
     except Exception:  # health: allow BLE001
-        found = 0
+        return 0
+    return 0
+
+
+def _desktop_app_pid(fresh: bool = False) -> int:
+    """PID of the Unsloth desktop app, or 0. While it runs, it owns the backend.
+
+    Memoized for ``_APP_PID_TTL_S`` unless *fresh* — the chip polls every few seconds.
+    """
+    global _APP_PID_CACHE
+    now = time.monotonic()
+    if not fresh and _APP_PID_CACHE is not None and (now - _APP_PID_CACHE[0]) < _APP_PID_TTL_S:
+        return _APP_PID_CACHE[1]
+    found = _probe_app_pid()
     _APP_PID_CACHE = (now, found)
     return found
 
@@ -312,6 +336,10 @@ def settings_write(payload: dict) -> Any:
         save_plugin_setting(_PLUGIN_ID, ("unload_on_switch",), value)
     except PermissionError as exc:
         return JSONResponse(status_code=403, content={"ok": False, "error": str(exc)})
+    except ValueError as exc:
+        # The writer rejects a key or value it cannot store; that is the caller's request
+        # being wrong, not the server failing.
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
     except Exception as exc:  # health: allow BLE001
         return JSONResponse(status_code=500, content={"ok": False, "error": type(exc).__name__})
     return {"ok": True, "unload_on_switch": value}

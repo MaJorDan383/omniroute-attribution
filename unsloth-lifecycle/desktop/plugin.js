@@ -96,8 +96,26 @@ function UnslothChip({ ctx }) {
     setBusy(true)
     setNotice('')
     ctx
-      .rest('/unload', { method: 'POST' })
-      .then(() => {
+      // The bridge's default request budget is 30 s, but a large GGUF teardown can run
+      // for well over two minutes (Studio documents 160 s for a 600 GB model). Without
+      // an explicit budget the chip would report a failure while the unload was still
+      // progressing. Matches the server-side cap.
+      .rest('/unload', { method: 'POST', timeoutMs: 210000 })
+      .then((result) => {
+        // A refusal can arrive either as a rejection or as a body with ok:false,
+        // depending on the bridge. Treat both as a failure, or a refused unload
+        // would poll ten times and then quietly show the model still loaded with
+        // no explanation.
+        if (result && result.ok === false) {
+          if (!aliveRef.current) return
+          setBusy(false)
+          setNotice(
+            result.error
+              || (result.failed && result.failed.length ? 'unload failed' : 'nothing to unload')
+          )
+          status.refetch()
+          return
+        }
         // Teardown runs on the server's thread; poll promptly rather than
         // refetching once and showing a stale "loaded". The chain is bounded and
         // cancelled on unmount (see timerRef) so a reload mid-unload cannot keep

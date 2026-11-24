@@ -173,6 +173,21 @@ custom`) is the only proof the local server answered.
   running** — the backend then behaves exactly like one the app started, parent watchdog
   included (correct: it should die with its owner). With the app **closed** it passes
   nothing, so a headless backend still outlives Hermes.
+- **Non-string model ids are dropped.** A `models:` list can carry `{"id": null}` or a bare
+  number; `str()` on those invented ids like `"None"` and `"7"`, which then got written back
+  into `config.yaml` as real models. Only string ids count now, and a non-str/non-dict list
+  entry no longer raises.
+- **Loopback hostnames are equivalent.** `localhost`, `127.0.0.1` and `::1` all match, so a
+  `model.provider: custom` launch pointed at Studio one way still gets autostart when the
+  plugin's own endpoint is spelled the other way.
+- **The ownership guard is not Windows-only.** Windows uses a Toolhelp snapshot (a
+  `tasklist` subprocess measured 481 ms); other platforms use one `ps` pass. Without that,
+  the guard would silently vanish on the macOS/Linux builds the manifest advertises, and an
+  unload could interrupt the Studio app there.
+- **Unload waits are sized for real teardowns.** Studio documents 160 s for a 600 GB GGUF,
+  so both the agent call and the dashboard route allow 200 s, and the chip passes an explicit
+  `timeoutMs` — the bridge's default 30 s budget would have reported failure on a large model
+  while its unload was still progressing.
 - **Boolean settings arrive as strings.** `hermes config set` can store `"false"`,
   which is truthy; flags are coerced through the same tolerance core uses.
 - **Config churn.** The id comparison is set-based and preserves existing order, so a

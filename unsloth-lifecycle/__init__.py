@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 10
+MODULE_VERSION = 11
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -63,7 +63,9 @@ HEALTH_DEADLINE_S = 14.0
 # wait for a cold server. An 8s turn-sized budget made the first sync after every cold
 # start time out (cold ``/v1/models`` measured 43s) and left the picker stale.
 SYNC_CATALOG_TIMEOUT_S = 60.0
-UNLOAD_TIMEOUT_S = 90.0          # a 24B teardown can take tens of seconds
+# Studio's own unload route documents a 160s teardown for a 600 GB GGUF, so a
+# 90s cap would report failure while the unload was still progressing.
+UNLOAD_TIMEOUT_S = 200.0
 PROBE_TIMEOUT_S = 2.5
 
 # After a failed start, do not try again for this long (a broken install must not spawn
@@ -85,6 +87,7 @@ _MAX_TURN_TRACK = 128
 
 # Toolhelp process walk constants. A module-level struct (not a per-call one) so the
 # lookup stays allocation-free; defined only on Windows, where it is used.
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 _TH32CS_SNAPPROCESS = 0x00000002
 _DESKTOP_APP_EXE = "unsloth-studio.exe"
 if os.name == "nt":  # pragma: no cover - platform specific
@@ -255,6 +258,12 @@ def _get(url: str, key: str, timeout: float) -> tuple[int, bytes]:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
+        # HTTPError is itself a response object holding a socket; leaving it to the GC
+        # is a slow descriptor leak on a helper this hot. Close it explicitly.
+        try:
+            exc.close()
+        except Exception:  # health: allow BLE001
+            pass
         return exc.code, b""
     except Exception:  # health: allow BLE001 -- refused/timeout are both "not up"
         return 0, b""
@@ -463,6 +472,21 @@ def _desktop_app_pid() -> int:
     unloading a model the app is using.
     """
     if os.name != "nt":
+        # No Toolhelp off Windows, but the guard must not silently vanish: the plugin
+        # declares macOS/Linux support, and unloading a model the Studio app owns would
+        # interrupt it there too. One `ps` pass, and only off the turn path.
+        try:
+            out = subprocess.run(["ps", "-A", "-o", "pid=,comm="],
+                                 capture_output=True, text=True, timeout=10).stdout
+            for line in out.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) != 2 or not parts[0].isdigit():
+                    continue
+                name = parts[1].strip().rsplit("/", 1)[-1].lower()
+                if name in (_DESKTOP_APP_EXE, "unsloth-studio"):
+                    return int(parts[0])
+        except Exception:  # health: allow BLE001
+            logger.debug("unsloth-lifecycle: POSIX app probe failed", exc_info=True)
         return 0
     try:
         import ctypes
@@ -680,15 +704,24 @@ def _declared_ids(cfg: dict, provider: str) -> list[str]:
     ``config.yaml`` as a model.
     """
     prov = (cfg.get("providers") or {}).get(provider)
-    models = (prov or {}).get("models")
+    models = (prov or {}).get("models") if isinstance(prov, dict) else None
     ids: list[str] = []
     if isinstance(models, dict):
-        ids = [str(k) for k in models]
+        # Non-string keys (YAML allows them) are not model ids; str() would turn a None
+        # key into the literal id "None", which then gets written back as a real model.
+        ids = [k for k in models if isinstance(k, str)]
     elif isinstance(models, list):
-        ids = [m if isinstance(m, str) else str((m or {}).get("id", ""))
-               for m in models if m]
+        for entry in models:
+            if isinstance(entry, str):
+                ids.append(entry)
+            elif isinstance(entry, dict):
+                # Only a string ``id`` counts: ``None``/numbers here are not model ids,
+                # and str() on them invented ids like "None" and "7".
+                mid = entry.get("id")
+                if isinstance(mid, str):
+                    ids.append(mid)
     elif isinstance(models, str) and models.strip():
-        ids = [part.strip() for part in models.split(",")]
+        ids = models.split(",")
     return [mid.strip() for mid in ids if mid and mid.strip()]
 
 
@@ -788,8 +821,15 @@ def _provider_matches(provider: str | None, base_url: str | None, target: str, t
 
         a = urlparse((base_url or "").strip())
         b = urlparse(target_url.strip())
-        return bool(a.hostname and b.hostname) and (
-            a.hostname == b.hostname and a.port == b.port)
+        if not (a.hostname and b.hostname):
+            return False
+        # "localhost" and "127.0.0.1" (and "::1") are the same endpoint; a custom
+        # provider pointed at Studio one way must still match the other, or autostart
+        # silently does nothing for an otherwise correct config.
+        host_a, host_b = a.hostname.lower(), b.hostname.lower()
+        same_host = (host_a == host_b
+                     or (host_a in _LOOPBACK_HOSTS and host_b in _LOOPBACK_HOSTS))
+        return same_host and a.port == b.port
     except Exception:  # health: allow BLE001
         return False
 
