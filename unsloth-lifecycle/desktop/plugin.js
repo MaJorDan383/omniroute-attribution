@@ -1,0 +1,243 @@
+/**
+ * Unsloth lifecycle — desktop half.
+ *
+ * One status-bar chip showing whether the local Unsloth Studio backend is up and
+ * which model is holding VRAM, plus a menu with a manual "free VRAM now".
+ *
+ * Why a manual unload: the agent half unloads automatically when a turn runs on
+ * another provider, but that only fires once a turn *has* run. This chip lets the
+ * user free the VRAM at the moment they switch, instead of waiting for the first
+ * turn on the new provider.
+ *
+ * Data: GET /api/plugins/unsloth-lifecycle/status (dashboard half reads Studio
+ * directly). POST /unload frees VRAM; POST /settings toggles unload_on_switch.
+ *
+ * Plain ESM, loaded uncompiled — UI is jsx() calls, not JSX syntax.
+ *
+ * SDK notes (verified against the installed SDK, same as the ZONOS3 chip):
+ *   - `jsx` comes from 'react/jsx-runtime', not from the SDK.
+ *   - Only five DropdownMenu parts ship (Menu/Content/Item/Separator/Trigger);
+ *     there is no DropdownMenuLabel, so a styled div is the section label.
+ *   - Atom subscription is `useValue`; `useQuery` is the polling layer.
+ *   - `ctx.rest(path, opts)` is the only door to this plugin's backend.
+ */
+
+import {
+  cn,
+  Codicon,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+  useQuery
+} from '@hermes/plugin-sdk'
+import { useEffect, useState } from 'react'
+import { jsx } from 'react/jsx-runtime'
+
+const ID = 'unsloth-lifecycle'
+const POLL_MS = 5000
+const MENU_LABEL =
+  'px-2 py-1 text-[0.6875rem] font-semibold uppercase tracking-wide text-muted-foreground'
+const NOTE = 'px-2 pb-1 text-xs text-muted-foreground'
+
+/** "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF" -> "LFM2.5-24B-A2B-Uncensored"
+ *  Also handles the absolute Windows path Studio reports for an inventory-loaded
+ *  model ("C:\models\x\Bar-9B-GGUF"), which would otherwise fill the statusbar. */
+function shortModel(id) {
+  if (!id) return ''
+  const text = String(id)
+  const base = text.split(/[\\/]/).filter(Boolean).pop() || text
+  return base.replace(/-GGUF$/i, '')
+}
+
+function label(state) {
+  if (!state || state.ok === false) return 'Unsloth ?'
+  if (!state.server_up) return 'Unsloth off'
+  if (state.loaded && state.loaded.length) return `Unsloth ${shortModel(state.loaded[0])}`
+  return 'Unsloth idle'
+}
+
+function UnslothChip({ ctx }) {
+  const status = useQuery({
+    queryKey: [ID, 'status'],
+    queryFn: () => ctx.rest('/status'),
+    refetchInterval: POLL_MS
+  })
+  const [busyUnload, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+
+  // A refusal ("the app owns it") is only meaningful for the state it was raised in.
+  useEffect(() => {
+    setNotice('')
+  }, [status.data && status.data.loaded && status.data.loaded[0], status.data && status.data.app_pid])
+
+  const state = status.data || { ok: false }
+  const up = Boolean(state.server_up)
+  const loaded = state.loaded || []
+  const model = loaded[0] || ''
+  const busy = busyUnload
+  const canUnload = Boolean(state.can_unload)
+  const onSwitch = state.unload_on_switch !== false
+
+  const unload = () => {
+    setBusy(true)
+    setNotice('')
+    ctx
+      .rest('/unload', { method: 'POST' })
+      .then(() => {
+        // Teardown runs on the server's thread; poll promptly rather than
+        // refetching once and showing a stale "loaded".
+        let tries = 0
+        const tick = () => {
+          tries += 1
+          status.refetch()
+          if (tries < 10) setTimeout(tick, 700)
+          else setBusy(false)
+        }
+        setTimeout(tick, 700)
+      })
+      .catch((err) => {
+        setBusy(false)
+        setNotice(err && err.message ? err.message : 'unload failed')
+        status.refetch()
+      })
+  }
+
+  const save = (value) => {
+    ctx
+      .rest('/settings', { method: 'POST', body: { unload_on_switch: value } })
+      .then(() => status.refetch())
+      .catch(() => {})
+  }
+
+  return jsx(DropdownMenu, {
+    children: [
+      jsx(DropdownMenuTrigger, {
+        asChild: true,
+        children: jsx('button', {
+          type: 'button',
+          className: cn(
+            'hermes-unsloth-chip inline-flex h-full items-center gap-1 px-1.5 text-[0.6875rem]',
+            'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground',
+            up && loaded.length > 0 && 'hermes-unsloth-chip-hot',
+            !up && 'hermes-unsloth-chip-off'
+          ),
+          children: [
+            jsx(Codicon, {
+              name: busy ? 'sync' : up ? 'server-process' : 'server',
+              spinning: Boolean(busy),
+              className: 'hermes-unsloth-chip-icon'
+            }),
+            jsx('span', { className: 'hermes-unsloth-chip-label', children: label(state) })
+          ]
+        })
+      }),
+      jsx(DropdownMenuContent, {
+        align: 'end',
+        className: 'w-64',
+        children: [
+          jsx('div', { className: MENU_LABEL, children: 'Unsloth Studio' }),
+          jsx('div', {
+            className: `${NOTE} space-y-1`,
+            children: [
+              jsx('div', {
+                children: state.ok === false
+                  ? 'Status unavailable (plugin backend not reachable)'
+                  : up ? `Backend: up (${state.base_url})` : 'Backend: not running'
+              }),
+              up
+                ? jsx('div', {
+                  children: loaded.length
+                    ? `Loaded: ${shortModel(model)}`
+                    : 'Loaded: nothing (no VRAM held)'
+                })
+                : null,
+              state.app_owned
+                ? jsx('div', { children: 'Owned by: desktop app' })
+                : up
+                  ? jsx('div', { children: 'Owned by: this Hermes install' })
+                  : null
+            ]
+          }),
+          jsx(DropdownMenuSeparator, {}),
+          jsx('div', { className: MENU_LABEL, children: 'Free VRAM now' }),
+          jsx(DropdownMenuItem, {
+            disabled: busy || !canUnload,
+            onSelect: () => unload(),
+            children: [
+              jsx(Codicon, {
+                name: busy ? 'sync' : 'debug-stop',
+                spinning: Boolean(busy),
+                className: 'mr-2 text-xs'
+              }),
+              busy ? 'Unloading…' : 'Unload model'
+            ]
+          }),
+          !state.app_owned && !up && state.ok !== false
+            ? jsx('div', { className: NOTE, children: 'The backend is stopped already — nothing is held.' })
+            : null,
+          state.app_owned
+            ? jsx('div', {
+              className: NOTE,
+              children: 'The desktop app owns this backend; unload from Studio so you do not interrupt it.'
+            })
+            : null,
+          canUnload && !busy
+            ? jsx('div', { className: NOTE, children: 'Frees the model but leaves the server up, so the next turn only reloads weights.' })
+            : null,
+          notice ? jsx('div', { className: NOTE, children: notice }) : null,
+          jsx(DropdownMenuSeparator, {}),
+          jsx('div', { className: MENU_LABEL, children: 'Automation' }),
+          jsx(DropdownMenuItem, {
+            onSelect: () => save(!onSwitch),
+            children: [
+              jsx(Codicon, {
+                name: onSwitch ? 'check' : 'blank',
+                className: 'mr-2 text-xs'
+              }),
+              'Unload when a turn uses another provider'
+            ]
+          }),
+          jsx('div', {
+            className: NOTE,
+            children: 'Applies to the next turn that runs on a different provider.'
+          })
+        ]
+      })
+    ]
+  })
+}
+
+const CHIP_CSS = `
+.hermes-unsloth-chip { white-space: nowrap; }
+.hermes-unsloth-chip-icon { font-size: 12px; opacity: .7; }
+.hermes-unsloth-chip-hot .hermes-unsloth-chip-icon { opacity: 1; }
+.hermes-unsloth-chip-off .hermes-unsloth-chip-label { opacity: .6; }
+/* Cap the label: a model id can be long, and the statusbar is shared. */
+.hermes-unsloth-chip-label {
+  white-space: nowrap;
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+`
+
+export default {
+  id: ID,
+  name: 'Unsloth',
+  defaultEnabled: true,
+  register(ctx) {
+    const style = document.createElement('style')
+    style.textContent = CHIP_CSS
+    document.head.append(style)
+    ctx.onDispose(() => style.remove())
+
+    ctx.register({
+      id: 'chip',
+      area: 'statusBar.right',
+      order: 32,
+      render: () => jsx(UnslothChip, { ctx })
+    })
+  }
+}

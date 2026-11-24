@@ -64,6 +64,38 @@ All optional, under `plugins.entries.unsloth-lifecycle.settings`:
 | `unload_on_switch` | `true` | Unload the Studio model when a turn runs on another provider |
 | `studio_home` | auto-detected | A non-default Studio install path |
 
+## Statusbar chip (desktop app)
+
+The desktop half adds one chip to `statusBar.right` — `Unsloth <model>`, `Unsloth idle`,
+`Unsloth off`, or `Unsloth ?` when its backend is unreachable. Its menu shows the base URL,
+what is resident, whether the desktop app or this Hermes install owns the backend, and:
+
+- **Unload model** — frees VRAM immediately. This is the manual counterpart to
+  `unload_on_switch`: the automatic path only fires once a turn *has* run on another
+  provider, so the chip exists to free the memory at the moment you switch instead.
+  It leaves the server up, so the next Unsloth turn reloads weights rather than paying the
+  full cold start.
+- **Unload when a turn uses another provider** — toggles `unload_on_switch`.
+
+It **refuses** (409, with the reason in the menu) while the Unsloth desktop app is running:
+that backend is the app's, and yanking its model would interrupt it. Studio's own 900 s
+idle timer covers that case.
+
+This half is opt-in by design — a folder carrying `.hermes-package.json` inventories as
+`disabled` regardless of `defaultEnabled`, so enable it once under **Capabilities →
+Plugins** after a Rescan (or app restart). The Python half needs no such toggle.
+
+Layout:
+
+```
+unsloth-lifecycle/
+  plugin.yaml            agent half manifest
+  __init__.py            hooks: autostart, catalog sync, unload-on-switch
+  desktop/plugin.js      statusbar chip (copied to desktop-plugins/ by the shell)
+  dashboard/plugin_api.py  /status, /unload, /settings
+  dashboard/manifest.json  api wiring; tab.hidden because the UI is the chip, not a tab
+```
+
 ## Verification
 
 ```bash
