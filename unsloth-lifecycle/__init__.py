@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 12
+MODULE_VERSION = 13
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -133,6 +133,64 @@ STUDIO_HOME_TTL_S = 60.0
 # ─────────────────────────── settings ───────────────────────────
 
 
+# ── handoff files ──────────────────────────────────────────────────────────
+# Hermes' config lock is a process-local RLock, so the agent and the dashboard writing
+# config.yaml concurrently could each lose the other's change. The halves therefore own
+# ONE file each and never write the other's:
+#   _runtime.json          agent -> dashboard   (diagnostics for the chip)
+#   _settings_override.json dashboard -> agent  (the chip's toggle)
+_PLUGIN_DIR = Path(__file__).resolve().parent
+_RUNTIME_NAME = "_runtime.json"
+_OVERRIDE_NAME = "_settings_override.json"
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    """Write JSON so a reader never sees a partial file (temp + os.replace)."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: could not write %s", path.name, exc_info=True)
+
+
+def _file_sig(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _read_override() -> dict:
+    """The chip's persisted toggles, or {} when absent/unreadable."""
+    try:
+        raw = (_PLUGIN_DIR / _OVERRIDE_NAME).read_text(encoding="utf-8", errors="replace")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # health: allow BLE001
+        return {}
+
+
+def _publish_runtime(**fields) -> None:
+    """Merge diagnostics into _runtime.json for the chip. Never raises."""
+    try:
+        path = _PLUGIN_DIR / _RUNTIME_NAME
+        current: dict = {}
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(existing, dict):
+                current = existing
+        except Exception:  # health: allow BLE001
+            current = {}
+        current.update(fields)
+        current["updated_at"] = time.time()
+        _atomic_write_json(path, current)
+    except Exception:  # health: allow BLE001
+        logger.debug("unsloth-lifecycle: runtime publish failed", exc_info=True)
+
+
 def _config_sig():
     """Cheap change signature for config.yaml, so a memo can be invalidated on edit."""
     try:
@@ -155,12 +213,21 @@ def _settings() -> dict:
     Returns a copy so no caller can mutate the cache.
     """
     global _SETTINGS_CACHE
-    sig = _config_sig()
-    if sig is not None and _SETTINGS_CACHE is not None and _SETTINGS_CACHE[0] == sig:
+    cfg_sig = _config_sig()
+    ov_sig = _file_sig(_PLUGIN_DIR / _OVERRIDE_NAME)
+    sig = (cfg_sig, ov_sig)
+    if _SETTINGS_CACHE is not None and _SETTINGS_CACHE[0] == sig:
         return dict(_SETTINGS_CACHE[1])
     out = _read_settings()
-    if sig is not None:
-        _SETTINGS_CACHE = (sig, out)
+    # The chip's toggles live in the override file, so the dashboard never has to write
+    # config.yaml while this process might also be writing it.
+    override = _read_override()
+    if "unload_on_switch" in override:
+        out["unload_on_switch"] = _as_bool(override["unload_on_switch"],
+                                           default=out["unload_on_switch"])
+    if "autostart" in override:
+        out["autostart"] = _as_bool(override["autostart"], default=out["autostart"])
+    _SETTINGS_CACHE = (sig, out)
     return dict(out)
 
 
@@ -592,11 +659,14 @@ def _spawn_server(home: Path, base_url: str) -> bool:
     try:
         subprocess.Popen(argv, **popen_kwargs)
         logger.info("unsloth-lifecycle: started Unsloth Studio API on %s", base_url)
+        _publish_runtime(last_spawn_at=time.time(), server_up=True, last_start_error="")
         return True
     except Exception as exc:  # health: allow BLE001
         global _LAST_START_ERROR, _LAST_START_AT
         _LAST_START_ERROR = f"{type(exc).__name__}: {exc}"[:300]
         _LAST_START_AT = time.monotonic()
+        _publish_runtime(server_up=False, last_start_error=_LAST_START_ERROR,
+                         last_start_at=time.time())
         logger.warning("unsloth-lifecycle: failed to start Unsloth Studio", exc_info=True)
         return False
 
@@ -693,6 +763,7 @@ def _ensure_running(base_url: str, key: str) -> bool:
             with _STATE_LOCK:
                 _LAST_FAILED_START = 0.0   # a success clears any earlier failure
             _LAST_START_ERROR = ""
+            _publish_runtime(server_up=True, last_start_error="")
             logger.info("unsloth-lifecycle: Unsloth Studio is up on %s", base_url)
             return True
         time.sleep(0.5)
@@ -701,6 +772,8 @@ def _ensure_running(base_url: str, key: str) -> bool:
         _LAST_FAILED_START = time.monotonic()
     _LAST_START_ERROR = f"started, but /api/health did not answer within {HEALTH_DEADLINE_S:.0f}s"
     _LAST_START_AT = time.monotonic()
+    _publish_runtime(server_up=False, last_start_error=_LAST_START_ERROR,
+                     last_start_at=time.time())
     logger.warning("unsloth-lifecycle: Unsloth did not answer on %s within %ss",
                    base_url, HEALTH_DEADLINE_S)
     return False
@@ -812,6 +885,7 @@ def _sync_models(base_url: str, key: str, provider: str,
         save_config(cfg)
         logger.info("unsloth-lifecycle: synced %d model(s) into providers.%s",
                     len(ordered), provider)
+        _publish_runtime(catalog_count=len(ordered), last_sync_at=time.time())
         return len(ordered)
     except Exception:  # health: allow BLE001 -- a sync failure must never break a turn
         logger.warning("unsloth-lifecycle: model sync failed", exc_info=True)
@@ -889,6 +963,7 @@ def _unload_loaded_model(base_url: str, key: str) -> int:
                 if resp.status == 200:
                     freed += 1
                     logger.info("unsloth-lifecycle: unloaded %r after provider switch", mid)
+                    _publish_runtime(model="", last_unload_at=time.time())
         except Exception:  # health: allow BLE001 — never let cleanup break anything
             logger.debug("unsloth-lifecycle: unload of %r failed", mid, exc_info=True)
     return freed

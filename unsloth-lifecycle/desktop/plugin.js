@@ -37,6 +37,9 @@ import { jsx } from 'react/jsx-runtime'
 
 const ID = 'unsloth-lifecycle'
 const POLL_MS = 5000
+// Nothing changes while no model is resident, so a 5 s poll there is two HTTP
+// round-trips plus a process probe, forever, to learn that nothing happened.
+const IDLE_POLL_MS = 20000
 const MENU_LABEL =
   'px-2 py-1 text-[0.6875rem] font-semibold uppercase tracking-wide text-muted-foreground'
 const NOTE = 'px-2 pb-1 text-xs text-muted-foreground'
@@ -44,6 +47,15 @@ const NOTE = 'px-2 pb-1 text-xs text-muted-foreground'
 /** "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF" -> "LFM2.5-24B-A2B-Uncensored"
  *  Also handles the absolute Windows path Studio reports for an inventory-loaded
  *  model ("C:\models\x\Bar-9B-GGUF"), which would otherwise fill the statusbar. */
+/** Seconds -> "just now" / "4 min ago" / "2 h ago". */
+function ago(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0))
+  if (s < 45) return 'just now'
+  if (s < 3600) return `${Math.round(s / 60)} min ago`
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`
+  return `${Math.round(s / 86400)} d ago`
+}
+
 function shortModel(id) {
   if (!id) return ''
   const text = String(id)
@@ -59,10 +71,13 @@ function label(state) {
 }
 
 function UnslothChip({ ctx }) {
+  // Poll hard only while a model is resident. Choosing the interval through state keeps
+  // this working across react-query versions that changed the refetchInterval signature.
+  const [pollMs, setPollMs] = useState(POLL_MS)
   const status = useQuery({
     queryKey: [ID, 'status'],
     queryFn: () => ctx.rest('/status'),
-    refetchInterval: POLL_MS
+    refetchInterval: pollMs
   })
   const [busyUnload, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
@@ -78,6 +93,11 @@ function UnslothChip({ ctx }) {
       if (timerRef.current) clearTimeout(timerRef.current)
     }
   }, [])
+
+  useEffect(() => {
+    const resident = Boolean(status.data && status.data.loaded && status.data.loaded.length)
+    setPollMs(resident ? POLL_MS : IDLE_POLL_MS)
+  }, [status.data])
 
   // A refusal ("the app owns it") is only meaningful for the state it was raised in.
   useEffect(() => {
@@ -198,6 +218,30 @@ function UnslothChip({ ctx }) {
                   : null
             ]
           }),
+          (() => {
+            const d = state.diagnostics || {}
+            const rows = []
+            if (d.last_start_error) {
+              rows.push(`Last start failed: ${d.last_start_error}`)
+            }
+            if (d.catalog_count !== null && d.catalog_count !== undefined) {
+              const at = d.last_sync_at ? ` (${ago(Date.now() / 1000 - d.last_sync_at)})` : ''
+              rows.push(`Catalog: ${d.catalog_count} model(s)${at}`)
+            }
+            if (d.last_unload_at) {
+              rows.push(`Last unload: ${ago(Date.now() / 1000 - d.last_unload_at)}`)
+            }
+            if (!rows.length) return null
+            return [
+              jsx(DropdownMenuSeparator, { key: 'diag-sep' }),
+              jsx('div', { key: 'diag-label', className: MENU_LABEL, children: 'Last activity' }),
+              jsx('div', {
+                key: 'diag-body',
+                className: `${NOTE} space-y-1`,
+                children: rows.map((text, i) => jsx('div', { key: i, children: text }))
+              })
+            ]
+          })(),
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Free VRAM now' }),
           jsx(DropdownMenuItem, {

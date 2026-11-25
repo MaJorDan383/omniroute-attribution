@@ -330,6 +330,55 @@ check("the error hook is actually registered",
       "transform_api_error_classification" in
       (PLUGIN / "__init__.py").read_text(encoding="utf-8"))
 
+
+print("\n== the halves each own one file (no shared config write) ==")
+# The dashboard used to write config.yaml while the agent also wrote it (catalog sync),
+# and Hermes' config lock is process-local -- so either change could be lost. The
+# dashboard now writes only the override file; the agent merges it over the config.
+OVERRIDE = ul._PLUGIN_DIR / ul._OVERRIDE_NAME
+RUNTIME = ul._PLUGIN_DIR / ul._RUNTIME_NAME
+_ov_before = OVERRIDE.read_bytes() if OVERRIDE.exists() else None
+_rt_before = RUNTIME.read_bytes() if RUNTIME.exists() else None
+try:
+    if OVERRIDE.exists():
+        OVERRIDE.unlink()
+    if RUNTIME.exists():
+        RUNTIME.unlink()
+
+    from hermes_cli.config import get_config_path as _gcp
+    cfg_path = Path(_gcp())
+    cfg_before = (cfg_path.stat().st_mtime_ns, cfg_path.stat().st_size)
+
+    wrote = api.settings_write({"unload_on_switch": False})
+    check("settings write succeeds", wrote.get("ok") is True)
+    check("settings write creates the override file", OVERRIDE.exists())
+    check("settings write does NOT touch config.yaml",
+          (cfg_path.stat().st_mtime_ns, cfg_path.stat().st_size) == cfg_before)
+    check("agent reads the override over the config",
+          ul._settings()["unload_on_switch"] is False)
+
+    api.settings_write({"unload_on_switch": True})
+    check("override flip is picked up", ul._settings()["unload_on_switch"] is True)
+    check("unknown keys are rejected", getattr(api.settings_write({"nope": 1}), "status_code", None) == 400)
+
+    # diagnostics travel agent -> dashboard through the runtime file
+    ul._publish_runtime(catalog_count=7, last_start_error="boom: refused")
+    import json as _json
+    diag = api.status().get("diagnostics", {})
+    check("dashboard reads the agent's runtime file", diag.get("catalog_count") == 7)
+    check("last start error is surfaced to the chip", diag.get("last_start_error") == "boom: refused")
+    check("status still reports the toggle", api.status()["unload_on_switch"] is True)
+finally:
+    if _ov_before is None:
+        OVERRIDE.unlink(missing_ok=True)
+    else:
+        OVERRIDE.write_bytes(_ov_before)
+    if _rt_before is None:
+        RUNTIME.unlink(missing_ok=True)
+    else:
+        RUNTIME.write_bytes(_rt_before)
+    ul._SETTINGS_CACHE = None
+
 print()
 if fails:
     print("FAILURES:", fails)

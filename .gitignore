@@ -31,3 +31,7 @@ cache/
 # Hermes runtime artifacts a plugin may drop beside itself
 *.pyc.tmp
 .omniroute-catalog.json
+
+# unsloth-lifecycle handoff files (runtime diagnostics + chip toggles)
+unsloth-lifecycle/_runtime.json
+unsloth-lifecycle/_settings_override.json

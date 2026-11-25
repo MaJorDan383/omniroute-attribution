@@ -95,6 +95,8 @@ unsloth-lifecycle/
   dashboard/plugin_api.py  /status, /unload, /settings
   dashboard/manifest.json  api wiring; tab.hidden because the UI is the chip, not a tab
   tests_regress.py       regression suite (safe against a live install)
+  _runtime.json          agent -> dashboard diagnostics (gitignored)
+  _settings_override.json dashboard -> agent toggles (gitignored)
 ```
 
 ## Failing loudly
@@ -118,7 +120,7 @@ It returns `reason: "timeout"`, which is exactly what core's transport verdict a
 
 ```bash
 cd "$HERMES_HOME/plugins/unsloth-lifecycle"
-python tests_regress.py          # 77 checks, exit 1 on any failure
+python tests_regress.py          # 86 checks, exit 1 on any failure
 ```
 
 `tests_regress.py` covers the parsers, URL/endpoint resolution, provider matching, the
@@ -129,6 +131,32 @@ starts, stops or unloads a real model, so it is safe to run against a live Herme
 It already earned its keep: it caught the unload tracker trimming from a `set` (arbitrary
 eviction, so a turn could unload twice) and the endpoint match above, which never fired on
 real httpx error strings.
+
+
+## Two files, one writer each
+
+Hermes' `_CONFIG_LOCK` is a **process-local `RLock`**. The agent and the dashboard are
+separate processes, and both used to read-modify-write `config.yaml` — the agent for the
+catalog sync, the dashboard for the chip's toggle — so either change could silently
+overwrite the other. Rather than add a cross-process lock, each half now owns exactly one
+file and never writes the other's:
+
+| File | Writer | Reader | Holds |
+|---|---|---|---|
+| `_settings_override.json` | dashboard | agent | `unload_on_switch`, `autostart` |
+| `_runtime.json` | agent | dashboard | last start error/time, spawn/unload/sync times, catalog count |
+
+The agent merges the override over the config defaults (so `config.yaml` stays the
+documented home for the defaults), and the dashboard serves the runtime file to the chip as
+`status.diagnostics`. Both live beside the plugin and are gitignored.
+
+## The chip shows what happened
+
+`/status` carries a `diagnostics` block the chip renders under **Last activity**: the last
+start failure (the same text the classification hook explains a turn with), catalog size and
+how long ago it synced, and when the model was last unloaded. It also polls at 5 s only
+while a model is resident and backs off to 20 s otherwise — two HTTP round-trips plus a
+process probe every 5 s just to learn that nothing changed is pure waste.
 
 ## Verification
 
@@ -226,9 +254,10 @@ custom`) is the only proof the local server answered.
   which is truthy; flags are coerced through the same tolerance core uses.
 - **Config churn.** The id comparison is set-based and preserves existing order, so a
   turn does not rewrite `config.yaml` when nothing changed.
-- **Concurrency.** Only one start and one sync in flight per process; the turn trackers are
-  bounded at 128 ids and trimmed under the lock (unbounded before: 500 entries after 500
-  cross-provider turns).
+- **Concurrency.** Only one start, one sync and one unload in flight per process; the turn
+  trackers are bounded at 128 ids and trimmed under the lock, oldest first (a `set` would
+  evict arbitrarily — measured 500 entries after 500 cross-provider turns before bounding).
+- **The halves never share a config write.** See below.
 
 ## Unload on provider switch
 

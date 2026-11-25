@@ -42,6 +42,28 @@ _PROBE_TIMEOUT = 2.5
 # failure while the unload was still progressing.
 _UNLOAD_TIMEOUT = 200.0
 
+# Handoff files, one writer each. Hermes' config lock is a process-local RLock, so this
+# half writing config.yaml while the agent might also write it could lose either change.
+# The dashboard therefore owns the override file and only READS the agent's runtime file.
+_PLUGIN_DIR = Path(__file__).resolve().parent.parent
+_OVERRIDE_NAME = "_settings_override.json"
+_RUNTIME_NAME = "_runtime.json"
+
+
+def _read_json_file(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # health: allow BLE001
+        return {}
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    """Temp + os.replace, so the agent never reads a half-written file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
 
 # ── config / endpoint resolution ────────────────────────────────────────────
 
@@ -62,6 +84,9 @@ def _settings() -> dict:
                     out[key] = str(user[key])
             if "unload_on_switch" in user:
                 out["unload_on_switch"] = _as_bool(user["unload_on_switch"], True)
+        override = _read_json_file(_PLUGIN_DIR / _OVERRIDE_NAME)
+        if "unload_on_switch" in override:
+            out["unload_on_switch"] = _as_bool(override["unload_on_switch"], out["unload_on_switch"])
         # The provider block wins for the endpoint, matching the agent half.
         prov = (cfg.get("providers") or {}).get(out["provider"]) or {}
         if isinstance(prov, dict):
@@ -257,6 +282,17 @@ def status() -> dict:
     loaded = _loaded_models(root, key) if up else []
     app_pid = _desktop_app_pid()
 
+    runtime = _read_json_file(_PLUGIN_DIR / _RUNTIME_NAME)
+    diagnostics = {
+        "last_start_error": str(runtime.get("last_start_error") or ""),
+        "last_start_at": runtime.get("last_start_at") or 0,
+        "last_spawn_at": runtime.get("last_spawn_at") or 0,
+        "last_unload_at": runtime.get("last_unload_at") or 0,
+        "last_sync_at": runtime.get("last_sync_at") or 0,
+        "catalog_count": runtime.get("catalog_count"),
+        "agent_updated_at": runtime.get("updated_at") or 0,
+    }
+
     return {
         "ok": True,
         "plugin": _PLUGIN_ID,
@@ -270,6 +306,7 @@ def status() -> dict:
         "app_owned": bool(app_pid),
         "can_unload": bool(up and loaded and not app_pid),
         "unload_on_switch": bool(settings["unload_on_switch"]),
+        "diagnostics": diagnostics,
         "checked_at": time.time(),
     }
 
@@ -324,22 +361,33 @@ def unload() -> Any:
     return {"ok": bool(unloaded) or not failed, "unloaded": unloaded, "failed": failed}
 
 
+_TOGGLE_KEYS = ("unload_on_switch", "autostart")
+
+
 @router.post("/settings")
 def settings_write(payload: dict) -> Any:
-    """Persist ``unload_on_switch`` through the canonical plugin-settings writer."""
-    if "unload_on_switch" not in payload:
-        return JSONResponse(status_code=400, content={"ok": False, "error": "nothing to set"})
-    value = _as_bool(payload["unload_on_switch"], True)
-    try:
-        from hermes_cli.plugins_state import save_plugin_setting
+    """Persist the chip's toggles to the override file the agent reads.
 
-        save_plugin_setting(_PLUGIN_ID, ("unload_on_switch",), value)
+    Deliberately NOT written to config.yaml. ``save_plugin_setting`` would be the canonical
+    writer, but Hermes' config lock is a process-local RLock, and the agent half also
+    writes config.yaml (the catalog sync) from a different process — two read-modify-write
+    cycles that could each drop the other's change. One writer per file removes the race
+    entirely, and the agent merges this file over the config defaults.
+    """
+    keys = [k for k in _TOGGLE_KEYS if k in payload]
+    if not keys:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "nothing to set"})
+
+    path = _PLUGIN_DIR / _OVERRIDE_NAME
+    try:
+        current = _read_json_file(path)
+        written = {}
+        for key in keys:
+            written[key] = _as_bool(payload[key], current.get(key, True))
+            current[key] = written[key]
+        _write_json_atomic(path, current)
     except PermissionError as exc:
         return JSONResponse(status_code=403, content={"ok": False, "error": str(exc)})
-    except ValueError as exc:
-        # The writer rejects a key or value it cannot store; that is the caller's request
-        # being wrong, not the server failing.
-        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
     except Exception as exc:  # health: allow BLE001
         return JSONResponse(status_code=500, content={"ok": False, "error": type(exc).__name__})
-    return {"ok": True, "unload_on_switch": value}
+    return {"ok": True, **written}
