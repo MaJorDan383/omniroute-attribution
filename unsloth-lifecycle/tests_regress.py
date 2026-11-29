@@ -368,6 +368,8 @@ try:
     check("dashboard reads the agent's runtime file", diag.get("catalog_count") == 7)
     check("last start error is surfaced to the chip", diag.get("last_start_error") == "boom: refused")
     check("status still reports the toggle", api.status()["unload_on_switch"] is True)
+    check("status exposes the model Hermes requests",
+          "default_model" in api.status(), str(sorted(api.status())))
 finally:
     if _ov_before is None:
         OVERRIDE.unlink(missing_ok=True)
@@ -410,51 +412,78 @@ finally:
 
 print("\n== POST /load (a started backend is not a serving one) ==")
 # Studio answers /v1/chat/completions with 404 while nothing is resident, so a backend this
-# plugin started 404s every turn until a model is loaded -- and the turn silently falls back
-# to another provider. The chip offers an explicit load instead of grabbing VRAM on a guess.
-_oj2, _op2 = api._json, api._desktop_app_pid
+# plugin started 404s every turn until a model is loaded -- and Hermes then falls back to
+# another provider, silently. The chip offers an explicit load.
+_oj2, _op2, _od2 = api._json, api._desktop_app_pid, api._default_model
+import urllib.request as _u
+saved_open = _u.urlopen
+
+
+class _Resp:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _stub(resident, healthy=True, app_pid=0, default_model="a/b-GGUF", capture=None):
+    def _json(url, key, timeout=2.5):
+        if url.endswith("/api/health"):
+            return {"status": "healthy"} if healthy else None
+        if url.endswith("/api/inference/status"):
+            return {"loaded": list(resident), "active_model": (resident[0] if resident else None)}
+        return None
+
+    def _open(req, timeout=None):
+        if capture is not None:
+            capture["url"] = req.full_url
+            capture["body"] = req.data
+        return _Resp()
+
+    api._json = _json
+    api._desktop_app_pid = lambda *a, **k: app_pid
+    api._default_model = lambda root, key: default_model
+    _u.urlopen = _open
+
+
 try:
-    api._desktop_app_pid = lambda *a, **k: 4321
+    # Loading is additive, so it must work while the desktop app owns the backend --
+    # refusing there was why the chip's button sat dead whenever Studio was open.
+    sent = {}
+    _stub([], app_pid=4321, capture=sent)
     r = api.load_model_route({})
-    check("load refuses while the app owns the backend", getattr(r, "status_code", None) == 409)
+    check("load works while the app owns an EMPTY backend", r.get("ok") is True, str(r))
+    check("load posts model_path to /api/inference/load",
+          sent.get("url", "").endswith("/api/inference/load")
+          and b"model_path" in (sent.get("body") or b""), str(sent.get("url")))
 
-    api._desktop_app_pid = lambda *a, **k: 0
-    api._json = lambda url, key, timeout=2.5: None
+    # Same model already resident -> genuinely nothing to do.
+    _stub(["a/b-GGUF"])
     r = api.load_model_route({})
-    check("load declines when the backend is down", r.get("ok") is False)
+    check("already-resident load is a no-op, not an error",
+          r.get("ok") is True and r.get("note") == "already loaded", str(r))
 
-    api._json = lambda url, key, timeout=2.5: {"status": "healthy"}
-    _orig_default = api._default_model
-    api._default_model = lambda root, key: ""
+    # A DIFFERENT model resident is the common case (Studio keeps whatever was last
+    # picked) and must still be loadable, or the button is dead exactly when it is useful.
+    sent2 = {}
+    _stub(["other/model-GGUF"], capture=sent2)
+    r = api.load_model_route({})
+    check("a different resident model can still be loaded",
+          r.get("ok") is True and b"a/b-GGUF" in (sent2.get("body") or b""), str(r))
+
+    _stub([], healthy=False)
+    r = api.load_model_route({})
+    check("load declines when the backend is down", r.get("ok") is False, str(r))
+
+    _stub([], default_model="")
     r = api.load_model_route({})
     check("load without any configured model is a 400", getattr(r, "status_code", None) == 400)
-    api._default_model = _orig_default
-
-    # Drive the real request path against a stub opener: prove the body is model_path.
-    import urllib.request as _u
-    sent = {}
-
-    class _Resp:
-        status = 200
-        def __enter__(self): return self
-        def __exit__(self, *a): return False
-
-    _orig_urlopen = _u.urlopen
-    def _fake_urlopen(req, timeout=None):
-        sent["url"] = req.full_url
-        sent["body"] = req.data
-        return _Resp()
-    _u.urlopen = _fake_urlopen
-    try:
-        r = api.load_model_route({})
-        check("load posts model_path to /api/inference/load",
-              sent.get("url", "").endswith("/api/inference/load")
-              and b"model_path" in (sent.get("body") or b""), str(sent.get("url")))
-        check("load reports success", r.get("ok") is True, str(r))
-    finally:
-        _u.urlopen = _orig_urlopen
 finally:
-    api._json, api._desktop_app_pid = _oj2, _op2
+    api._json, api._desktop_app_pid, api._default_model = _oj2, _op2, _od2
+    _u.urlopen = saved_open
 
 print()
 if fails:

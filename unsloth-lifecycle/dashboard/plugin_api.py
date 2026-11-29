@@ -284,6 +284,7 @@ def status() -> dict:
     loaded = _loaded_models(root, key) if up else []
     app_pid = _desktop_app_pid()
 
+    default_model = _default_model(root, key)
     runtime = _read_json_file(_PLUGIN_DIR / _RUNTIME_NAME)
     diagnostics = {
         "last_start_error": str(runtime.get("last_start_error") or ""),
@@ -308,6 +309,10 @@ def status() -> dict:
         "app_owned": bool(app_pid),
         "can_unload": bool(up and loaded and not app_pid),
         "unload_on_switch": bool(settings["unload_on_switch"]),
+        # What Hermes will actually request. The chip uses this to enable "Load" when the
+        # resident model is a DIFFERENT one, which is the common case (Studio keeps whatever
+        # was last picked) and used to leave the button permanently dead.
+        "default_model": default_model,
         "diagnostics": diagnostics,
         "checked_at": time.time(),
     }
@@ -413,20 +418,24 @@ def load_model_route(payload: dict) -> Any:
     root = _api_root(str(settings["base_url"]))
     key = _api_key(str(settings["key_env"]))
 
-    if _desktop_app_pid(fresh=True):
-        return JSONResponse(
-            status_code=409,
-            content={"ok": False, "app_owned": True,
-                     "error": "The Unsloth desktop app owns this backend - load the model in Studio."})
-
     health = _json(f"{root}/api/health", key)
     if not (isinstance(health, dict) and health.get("status") == "healthy"):
         return {"ok": False, "error": "backend is not running; the next turn will start it"}
 
+    # Loading is ADDITIVE and safe even when the desktop app owns the backend: it cannot
+    # interrupt anything the app is doing, and the app's UI shows the model it now serves.
+    # (Unload stays guarded -- that one is destructive.) The only real refusal is "there is
+    # already something resident", which is a no-op rather than an error.
     model = str(payload.get("model") or "").strip() or _default_model(root, key)
     if not model:
         return JSONResponse(status_code=400,
                             content={"ok": False, "error": "no model to load (none configured)"})
+
+    resident = _loaded_models(root, key)
+    if resident and resident[0] == model:
+        return {"ok": True, "loaded": model, "note": "already loaded"}
+
+    app_owned = bool(_desktop_app_pid(fresh=True))
 
     body = json.dumps({"model_path": model}).encode("utf-8")
     req = urllib.request.Request(
@@ -443,7 +452,7 @@ def load_model_route(payload: dict) -> Any:
     except Exception as exc:  # health: allow BLE001
         return {"ok": False, "error": type(exc).__name__}
 
-    return {"ok": True, "loaded": model, "diagnostics": ""}
+    return {"ok": True, "loaded": model, "app_owned": app_owned}
 
 
 @router.post("/settings")

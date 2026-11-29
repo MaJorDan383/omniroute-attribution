@@ -111,6 +111,11 @@ function UnslothChip({ ctx }) {
   const model = loaded[0] || ''
   const busy = busyUnload
   const canUnload = Boolean(state.can_unload)
+  // Hermes always requests the configured default. Studio keeps whatever was last
+  // picked, so "something is resident" is often the WRONG model -- that mismatch is
+  // why the Load button used to sit dead.
+  const wantModel = state.default_model || ''
+  const needsLoad = !loaded.length || (Boolean(wantModel) && model !== wantModel)
   const onSwitch = state.unload_on_switch !== false
 
   const unload = () => {
@@ -266,7 +271,10 @@ function UnslothChip({ ctx }) {
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Load' }),
           jsx(DropdownMenuItem, {
-            disabled: busyLoad || state.app_owned || !up || Boolean(loaded.length),
+            // Additive, so app ownership does not block it (refusing there was one dead
+            // button); it stays enabled whenever the model Hermes wants is not the one
+            // resident.
+            disabled: busyLoad || !up || !needsLoad,
             onSelect: () => load(),
             children: [
               jsx(Codicon, {
@@ -274,18 +282,32 @@ function UnslothChip({ ctx }) {
                 spinning: Boolean(busyLoad),
                 className: 'mr-2 text-xs'
               }),
-              busyLoad ? 'Loading…' : 'Load model'
+              busyLoad
+                ? 'Loading…'
+                : wantModel && needsLoad
+                  ? `Load ${shortModel(wantModel)}`
+                  : 'Load model'
             ]
           }),
           // Starting the backend is not the same as serving: Studio answers
           // /v1/chat/completions with 404 while nothing is resident, so a turn silently
           // falls back to another provider. Say it plainly.
-          !loaded.length && up && !state.app_owned
+          !up
             ? jsx('div', {
               className: NOTE,
-              children: 'Nothing is resident, so Unsloth turns 404 and fall back to another provider. Load a model to use this backend.'
+              children: 'The backend is not running — the next Unsloth turn starts it, or load from here once it is up.'
             })
-            : null,
+            : !loaded.length
+              ? jsx('div', {
+                className: NOTE,
+                children: 'Nothing is resident, so Unsloth turns 404 and fall back to another provider. Load a model to use this backend.'
+              })
+              : needsLoad
+                ? jsx('div', {
+                  className: NOTE,
+                  children: `Resident model is not the one Hermes requests${wantModel ? ` (${shortModel(wantModel)})` : ''}. Loading swaps it.`
+                })
+                : null,
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Free VRAM now' }),
           jsx(DropdownMenuItem, {

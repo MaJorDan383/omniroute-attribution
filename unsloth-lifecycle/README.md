@@ -120,7 +120,7 @@ It returns `reason: "timeout"`, which is exactly what core's transport verdict a
 
 ```bash
 cd "$HERMES_HOME/plugins/unsloth-lifecycle"
-python tests_regress.py          # 103 checks, exit 1 on any failure
+python tests_regress.py          # 105 checks, exit 1 on any failure
 ```
 
 `tests_regress.py` covers the parsers, URL/endpoint resolution, provider matching, the
@@ -168,10 +168,15 @@ still *succeeds*, just not locally. That is silent and expensive, so:
 - the chip has an explicit **Load model** action (`POST /load` → Studio's
   `/api/inference/load` with `model_path`, defaulting to `providers.unsloth.model` or the
   first declared id). It is manual on purpose: grabbing VRAM on a guess is your call.
-- the menu says so plainly while nothing is resident: *"Unsloth turns 404 and fall back to
+- it stays enabled whenever the model **Hermes will request** is not the one resident —
+  `/status` reports `default_model` for exactly that comparison. Studio keeps whatever was
+  last picked, so "something is resident" is frequently the wrong model, and a load button
+  disabled on that basis is dead precisely when it is useful. The item is labelled with the
+  model it would load (`Load LFM2.5-24B…`).
+- app ownership does **not** disable it: loading is additive and cannot interrupt anything
+  the app is doing. Only unload is destructive, and only unload is refused on that basis.
+- the menu says so plainly when nothing is resident: *"Unsloth turns 404 and fall back to
   another provider."*
-- `/load` refuses with 409 while the desktop app owns the backend — that model is the app's
-  to pick.
 
 Loading is slow by nature, so the route allows 600 s and the chip passes an explicit
 `timeoutMs` rather than the bridge's 30 s default.
