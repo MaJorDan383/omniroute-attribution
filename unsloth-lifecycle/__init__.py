@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 17
+MODULE_VERSION = 18
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -408,27 +408,8 @@ def _studio_home() -> Path | None:
 
 
 def _launcher_argv(home: Path, port: int) -> list[str] | None:
-    """The interpreter invocation that runs ``unsloth studio --api-only``.
-
-    Mirrors the generated ``unsloth.cmd`` launcher: run the managed interpreter and call
-    the CLI entry point directly. Avoids ``unsloth.exe`` (unsigned; Windows Application
-    Control denies it on managed machines) and avoids ``Start-Process`` (a shell hop that
-    can flash a console window).
-    """
-    py = home / "unsloth_studio" / "Scripts" / "python.exe"
-    if not py.is_file():
-        py = home / "unsloth_studio" / "Scripts" / "python"
-    if not py.is_file():
-        return None
-    bootstrap = (
-        "import sys, os; "
-        "sys.path[:1] = [x for x in sys.path[:1] "
-        "if getattr(sys.flags, 'safe_path', False) or x not in ('', os.getcwd())]; "
-        "sys.argv[0] = 'unsloth'; "
-        "from unsloth_cli import app; sys.exit(app())"
-    )
-    return [str(py), "-X", "utf8", "-c", bootstrap, "studio", "--api-only",
-            "-p", str(port), "-q"]
+    """Interpreter invocation for ``unsloth studio --api-only`` -- see ``unsloth_launch``."""
+    return _load_launcher().launcher_argv(home, port)
 
 
 def _port_of(base_url: str) -> int:
@@ -488,55 +469,13 @@ def _host_port(base_url: str, *, want_root: bool = False):
 
 
 def _clean_env() -> dict:
-    """Environment for the spawned server: the current one minus Python path leaks.
-
-    Hermes runs its own interpreter with ``PYTHONPATH`` pointing at its venv. A child
-    spawned from here inherits that, so Studio's ``python.exe`` imports Hermes's
-    ``pydantic_core`` against Studio's ``pydantic`` and dies with::
-
-        ImportError: cannot import name 'ArgsKwargs' from 'pydantic_core._pydantic_core'
-
-    Stripping the path-injection variables makes the child use its own environment.
-    """
-    return {
-        key: val
-        for key, val in os.environ.items()
-        if key.upper() not in (
-            "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONNOUSERSITE",
-            "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "PYTHONEXECUTABLE",
-        )
-    }
+    """Spawn environment minus Python path leaks -- see ``unsloth_launch.clean_env``."""
+    return _load_launcher().clean_env()
 
 
 def _hidden_popen_kwargs() -> dict:
-    """Windows flags that keep a spawned server from ever showing a console window.
-
-    The combination matters. ``DETACHED_PROCESS`` gives the child *no console at all*, and
-    Windows then **ignores** ``CREATE_NO_WINDOW`` — so the first grandchild that wants a
-    console (llama-server, or any Studio subprocess that forgets the flag) allocates a new,
-    visible one. That is the pop-up cmd window.
-
-    ``CREATE_NO_WINDOW`` alone gives the child an *invisible* console that grandchildren
-    inherit, so nothing ever pops up. ``STARTUPINFO``/``SW_HIDE`` mirrors what Unsloth
-    Studio's own ``windows_hidden_subprocess_kwargs()`` does for llama-server.
-
-    Detaching was never what kept the server alive: on Windows a child survives its
-    parent's exit regardless (verified both ways), and ``CREATE_NEW_PROCESS_GROUP`` is
-    still set so the server is not tied to a console control event.
-    """
-    if os.name != "nt":
-        return {"start_new_session": True}
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-    kwargs: dict = {"creationflags": flags}
-    startupinfo_factory = getattr(subprocess, "STARTUPINFO", None)
-    startf_use_showwindow = getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
-    if startupinfo_factory is not None:
-        info = startupinfo_factory()
-        info.dwFlags |= startf_use_showwindow
-        info.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
-        kwargs["startupinfo"] = info
-    return kwargs
+    """Console-suppression flags -- see ``unsloth_launch.hidden_popen_kwargs``."""
+    return _load_launcher().hidden_popen_kwargs()
 
 
 def _as_ctx_size(value) -> int:
@@ -701,20 +640,8 @@ def _spawn_server(home: Path, base_url: str) -> bool:
 
 
 def _port_open(host: str, port: int, timeout: float = 0.35) -> bool:
-    """Is *anything* listening on host:port, regardless of what it answers?
-
-    Needed to tell "nothing is there" from "something is there but not healthy yet".
-    Without this distinction a server that is mid-startup (port bound, ``/api/health``
-    not yet answering) looks dead, and ``_spawn_server`` launches a SECOND one. Studio's
-    ``--api-only`` sets ``abort_if_own_studio=False``, so that duplicate does not abort —
-    it silently binds a fallback port (8889, 8890, ...) which Hermes never talks to,
-    while the original finishes booting. The result is a stray server eating VRAM.
-    """
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+    """Is anything listening, healthy or not -- see ``unsloth_launch.port_open``."""
+    return _load_launcher().port_open(host, port, timeout)
 
 
 def _ensure_running(base_url: str, key: str) -> bool:

@@ -36,10 +36,12 @@ import { useEffect, useRef, useState } from 'react'
 import { jsx } from 'react/jsx-runtime'
 
 const ID = 'unsloth-lifecycle'
-const POLL_MS = 5000
-// Nothing changes while no model is resident, so a 5 s poll there is two HTTP
-// round-trips plus a process probe, forever, to learn that nothing happened.
-const IDLE_POLL_MS = 20000
+// A poll is two local HTTP calls (~78 ms), so waiting a whole 5 s to notice that Studio
+// finally came up is pure delay. Poll hard only while something is actually changing.
+const BUSY_POLL_MS = 1000     // a load or a backend start is in flight
+const POLL_MS = 3000          // backend up: switch/unload notices land quickly
+const DOWN_POLL_MS = 2000     // backend down: notice a fresh launch within ~2 s
+const MAX_MENU_MODELS = 15
 const MENU_LABEL =
   'px-2 py-1 text-[0.6875rem] font-semibold uppercase tracking-wide text-muted-foreground'
 const NOTE = 'px-2 pb-1 text-xs text-muted-foreground'
@@ -96,9 +98,10 @@ function UnslothChip({ ctx }) {
   }, [])
 
   useEffect(() => {
-    const resident = Boolean(status.data && status.data.loaded && status.data.loaded.length)
-    setPollMs(resident ? POLL_MS : IDLE_POLL_MS)
-  }, [status.data])
+    const d = status.data || {}
+    const serverBusy = Boolean(d.busy && d.busy.loading)
+    setPollMs(serverBusy || busyLoad ? BUSY_POLL_MS : d.server_up ? POLL_MS : DOWN_POLL_MS)
+  }, [status.data, busyLoad])
 
   // A refusal ("the app owns it") is only meaningful for the state it was raised in.
   useEffect(() => {
@@ -110,6 +113,14 @@ function UnslothChip({ ctx }) {
   const loaded = state.loaded || []
   const model = loaded[0] || ''
   const busy = busyUnload
+  // The route returns as soon as it accepts the work, so progress is server-reported:
+  // starting -> waiting -> loading -> done. Watching that is what lets the chip show a
+  // truthful 'Starting Unsloth…' instead of a fake spinner on a request that already
+  // returned.
+  const serverBusy = state.busy || {}
+  const loadInFlight = Boolean(serverBusy.loading) || busyLoad
+  const phase = serverBusy.phase || ''
+  const loadTarget = serverBusy.target || ''
   const canUnload = Boolean(state.can_unload)
   // Hermes always requests the configured default. Studio keeps whatever was last
   // picked, so "something is resident" is often the WRONG model -- that mismatch is
@@ -168,12 +179,14 @@ function UnslothChip({ ctx }) {
       })
   }
 
-  const load = () => {
+  // Loading a big GGUF takes minutes, so /load accepts the work and returns. Only the
+  // accept is waited on here; the progress comes from /status (busy.phase), which the
+  // chip already polls at 1 s while that is true.
+  const load = (modelId) => {
     setBusyLoad(true)
     setNotice('')
-    // Loading writes weights to VRAM and can take minutes; the bridge default is 30 s.
     ctx
-      .rest('/load', { method: 'POST', body: {}, timeoutMs: 620000 })
+      .rest('/load', { method: 'POST', body: { model: modelId }, timeoutMs: 30000 })
       .then((result) => {
         if (!aliveRef.current) return
         setBusyLoad(false)
@@ -277,50 +290,80 @@ function UnslothChip({ ctx }) {
             ]
           })(),
           jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'Load' }),
-          jsx(DropdownMenuItem, {
-            // Additive, so app ownership does not block it (refusing there was one dead
-            // button); it stays enabled whenever the model Hermes wants is not the one
-            // resident.
-            disabled: busyLoad || !up || !needsLoad,
-            onSelect: () => load(),
-            children: [
-              jsx(Codicon, {
-                name: busyLoad ? 'sync' : 'play',
-                spinning: Boolean(busyLoad),
-                className: 'mr-2 text-xs'
-              }),
-              busyLoad
-                ? 'Loading…'
-                : wantModel && needsLoad
-                  ? `Load ${shortModel(wantModel)}`
-                  : 'Load model'
-            ]
-          }),
+          jsx('div', { className: MENU_LABEL, children: 'Load a model' }),
+          // The catalog, not a single guess: picking the model is the user's call, and the
+          // backend is started headlessly (--api-only) so this works with the GUI closed.
+          ...(state.models || []).slice(0, MAX_MENU_MODELS).map((entry) =>
+            jsx(DropdownMenuItem, {
+              key: `load-${entry.id}`,
+              // Additive and safe even when the app owns the backend, so a stopped backend
+              // is not a reason to block it -- starting it is the point.
+              disabled: loadInFlight || busyUnload,
+              onSelect: () => load(entry.id),
+              children: [
+                jsx(Codicon, {
+                  name: entry.resident ? 'check' : 'play',
+                  className: 'mr-2 text-xs'
+                }),
+                shortModel(entry.id),
+                entry.id === wantModel
+                  ? jsx('span', {
+                    className: 'ml-2 text-[0.6875rem] text-muted-foreground',
+                    children: 'default'
+                  })
+                  : null
+              ]
+            })
+          ),
+          (state.models || []).length > MAX_MENU_MODELS
+            ? jsx('div', {
+              className: NOTE,
+              children: `…and ${(state.models || []).length - MAX_MENU_MODELS} more (set one as the default to load it)`
+            })
+            : null,
+          !(state.models || []).length
+            ? jsx('div', {
+              className: NOTE,
+              children: 'No models in the catalog yet — open Studio once so the agent half can sync them.'
+            })
+            : null,
+          // /load returns on accept, so this is the only truthful progress signal.
+          loadInFlight
+            ? jsx('div', {
+              className: NOTE,
+              children: phase === 'loading'
+                ? `Loading ${shortModel(loadTarget || wantModel)}…`
+                : 'Starting Unsloth (headless)…'
+            })
+            : serverBusy.phase === 'error' && serverBusy.error
+              ? jsx('div', { className: NOTE, children: serverBusy.error })
+              : null,
           // Starting the backend is not the same as serving: Studio answers
           // /v1/chat/completions with 404 while nothing is resident, so a turn silently
           // falls back to another provider. Say it plainly.
-          !up
+          !up && !loadInFlight
             ? jsx('div', {
               className: NOTE,
-              children: 'The backend is not running — the next Unsloth turn starts it, or load from here once it is up.'
+              children: 'The backend is not running — pick a model and it starts headlessly, no GUI needed.'
             })
-            : !loaded.length
+            : up && !loaded.length && !loadInFlight
               ? jsx('div', {
                 className: NOTE,
-                children: 'Nothing is resident, so Unsloth turns 404 and fall back to another provider. Load a model to use this backend.'
+                children: 'Nothing is resident, so Unsloth turns 404 and fall back to another provider.'
               })
-              : needsLoad && state.default_stale
-                ? jsx('div', {
-                  className: NOTE,
-                  children: `Hermes' configured default no longer exists. Loading ${shortModel(wantModel)} — repoint the default in Hermes to stop it asking.`
-                })
-                : needsLoad
+              : serverBusy.phase === 'error'
+                ? null
+                : state.default_stale
                   ? jsx('div', {
                     className: NOTE,
-                    children: `Resident model is not the one Hermes requests${wantModel ? ` (${shortModel(wantModel)})` : ''}. Loading swaps it.`
+                    children: `Hermes' configured default (${shortModel(state.configured_model)}) no longer exists — repoint it in Hermes.`
                   })
-                  : null,
+                  : needsLoad && !loadInFlight
+                    ? jsx('div', {
+                      className: NOTE,
+                      children: `Resident model is not the one Hermes requests${wantModel ? ` (${shortModel(wantModel)})` : ''}.`
+                    })
+                    : null,
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Free VRAM now' }),
           jsx(DropdownMenuItem, {

@@ -410,11 +410,15 @@ finally:
     ul._SETTINGS_CACHE = None
 
 
-print("\n== POST /load (a started backend is not a serving one) ==")
+print("\n== POST /load: async accept, catalogue, headless start ==")
 # Studio answers /v1/chat/completions with 404 while nothing is resident, so a backend this
 # plugin started 404s every turn until a model is loaded -- and Hermes then falls back to
-# another provider, silently. The chip offers an explicit load.
+# another provider, silently. /load now also STARTS the backend (--api-only, no GUI) and
+# accepts the work asynchronously, because booting Studio plus pulling a GGUF is minutes.
 _oj2, _op2, _od2 = api._json, api._desktop_app_pid, api._default_model
+_ol2, _oc2, _osh2, _owh2 = api._launcher, api._catalogue, api._studio_home, api._wait_health
+_owr2 = api._wait_resident
+_othr2 = api.threading.Thread
 import urllib.request as _u
 saved_open = _u.urlopen
 
@@ -429,7 +433,18 @@ class _Resp:
         return False
 
 
-def _stub(resident, healthy=True, app_pid=0, default_model="a/b-GGUF", capture=None):
+class _SyncThread:
+    """Run the worker inline, so the whole route+worker path is deterministic."""
+
+    def __init__(self, target=None, args=(), kwargs=None, **ignored):
+        self.target, self.args, self.kwargs = target, args, kwargs or {}
+
+    def start(self):
+        self.target(*self.args, **self.kwargs)
+
+
+def _stub(resident, healthy=True, app_pid=0, default_model="a/b-GGUF", capture=None,
+          models=("a/b-GGUF", "other/model-GGUF")):
     def _json(url, key, timeout=2.5):
         if url.endswith("/api/health"):
             return {"status": "healthy"} if healthy else None
@@ -446,43 +461,159 @@ def _stub(resident, healthy=True, app_pid=0, default_model="a/b-GGUF", capture=N
     api._json = _json
     api._desktop_app_pid = lambda *a, **k: app_pid
     api._default_model = lambda root, key: default_model
+    api._catalogue = lambda root=None, key=None, resident=(): [
+        {"id": m, "label": m, "resident": m in list(resident)} for m in models]
     _u.urlopen = _open
+    api._wait_resident = lambda *a, **k: True
+    api._set_busy(loading=False, phase="", target="", since=0.0, error="")
+    api.threading.Thread = _SyncThread
 
 
 try:
-    # Loading is additive, so it must work while the desktop app owns the backend --
-    # refusing there was why the chip's button sat dead whenever Studio was open.
+    # Loading is additive, so it must work while the desktop app owns the backend -- refusing
+    # there was why the chip's button sat dead whenever Studio was open.
     sent = {}
     _stub([], app_pid=4321, capture=sent)
     r = api.load_model_route({})
-    check("load works while the app owns an EMPTY backend", r.get("ok") is True, str(r))
+    check("load accepts while the app owns an EMPTY backend",
+          r.get("ok") is True and r.get("accepted") is True, str(r))
     check("load posts model_path to /api/inference/load",
           sent.get("url", "").endswith("/api/inference/load")
           and b"model_path" in (sent.get("body") or b""), str(sent.get("url")))
+    check("the worker finishes clean", api._busy_snapshot()["loading"] is False
+          and api._busy_snapshot()["phase"] == "done", str(api._busy_snapshot()))
 
-    # Same model already resident -> genuinely nothing to do.
+    # An explicitly chosen catalogue model is what gets loaded, not the default.
+    sent_choice = {}
+    _stub([], capture=sent_choice)
+    r = api.load_model_route({"model": "other/model-GGUF"})
+    check("an explicit catalogue choice is what loads",
+          r.get("target") == "other/model-GGUF"
+          and b"other/model-GGUF" in (sent_choice.get("body") or b""), str(r))
+
     _stub(["a/b-GGUF"])
     r = api.load_model_route({})
     check("already-resident load is a no-op, not an error",
           r.get("ok") is True and r.get("note") == "already loaded", str(r))
 
-    # A DIFFERENT model resident is the common case (Studio keeps whatever was last
-    # picked) and must still be loadable, or the button is dead exactly when it is useful.
+    # A DIFFERENT model resident is the common case (Studio keeps whatever was last picked).
     sent2 = {}
     _stub(["other/model-GGUF"], capture=sent2)
     r = api.load_model_route({})
     check("a different resident model can still be loaded",
           r.get("ok") is True and b"a/b-GGUF" in (sent2.get("body") or b""), str(r))
 
-    _stub([], healthy=False)
-    r = api.load_model_route({})
-    check("load declines when the backend is down", r.get("ok") is False, str(r))
-
     _stub([], default_model="")
     r = api.load_model_route({})
     check("load without any configured model is a 400", getattr(r, "status_code", None) == 400)
+
+    _stub([])
+    r = api.load_model_route({"model": "not/in/the/catalog"})
+    check("a model outside the catalog is a 400 (never load a deleted id)",
+          getattr(r, "status_code", None) == 400, str(r))
+
+    # Autostart off and nothing listening: refuse rather than hang or spawn.
+    _stub([], healthy=False)
+    r = api.load_model_route({"start": False})
+    check("load accepts then reports autostart-off as an error",
+          r.get("ok") is True and api._busy_snapshot()["phase"] == "error"
+          and "autostart" in api._busy_snapshot()["error"], str(api._busy_snapshot()))
+
+    # Backend down + start allowed: spawn headless, wait for health, THEN load.
+    spawned = {}
+
+    class _FakeLaunch:
+        DEFAULT_PORT = 8888
+
+        @staticmethod
+        def port_open(host, port, timeout=0.35):
+            return False          # nothing listening -> a spawn is legitimate
+
+        @staticmethod
+        def spawn_server(home, port, ctx_size=0, extra_env=None):
+            spawned.update(home=str(home), port=port, ctx=ctx_size)
+            return True, ""
+
+    _stub([], healthy=False, capture=sent)
+    api._launcher = lambda: _FakeLaunch
+    api._studio_home = lambda: __import__("pathlib").Path("C:/studio")
+    api._wait_health = lambda *a, **k: True
+    sent.clear()
+    r = api.load_model_route({})
+    check("a stopped backend is started headlessly, then loaded",
+          r.get("ok") is True and spawned.get("port") == 8888
+          and sent.get("url", "").endswith("/api/inference/load"), str((r, spawned, sent)))
+    check("the spawn is marked as starting a backend", r.get("starting_backend") is True, str(r))
+
+    # A backend that will not come up is an error, not a hang and not a fake success.
+    api._wait_health = lambda *a, **k: False
+    r = api.load_model_route({})
+    check("a backend that never comes up is reported as an error",
+          api._busy_snapshot()["phase"] == "error"
+          and "come up" in api._busy_snapshot()["error"], str(api._busy_snapshot()))
+    api._wait_health = _owh2
+
+    # A 200 that never becomes resident is NOT success -- measured live, Studio answered in
+    # ~2 s while still pulling the weights, so "done" has to mean "in loaded".
+    _stub([], capture=sent)
+    api._wait_resident = lambda *a, **k: False
+    r = api.load_model_route({})
+    check("an accepted load that never becomes resident is an error",
+          api._busy_snapshot()["phase"] == "error"
+          and "never became resident" in api._busy_snapshot()["error"],
+          str(api._busy_snapshot()))
+    api._wait_resident = lambda *a, **k: True
+
+    # A model whose weights are only partly on disk turns a "load" into a multi-GB download
+    # that holds Studio's inference lock for tens of minutes (observed live: 27 minutes,
+    # flat VRAM). Refuse it and say why, instead of silently doing that.
+    _stub([], capture=sent)
+    _oinv = api._inventory
+    api._inventory = lambda root, key: [
+        {"id": "a/b-GGUF", "partial": True, "task": None, "audio_type": None}]
+    r = api.load_model_route({})
+    check("a partly-downloaded model is refused with an explanation",
+          getattr(r, "status_code", None) == 409
+          and b"partially on disk" in (getattr(r, "body", b"") or b""), str(getattr(r, "body", r)))
+    api._inventory = _oinv
+
+    # A resident model is not what decides "starting_backend" -- a healthy backend with the
+    # wrong model loaded needs a swap, not a start.
+    _stub(["other/model-GGUF"], capture=sent)
+    r = api.load_model_route({"model": "a/b-GGUF"})
+    check("starting_backend is false when the backend is already up",
+          r.get("starting_backend") is False, str(r))
+
+    # One load at a time: a second click while busy must not start a second worker.
+    _stub([], capture=sent)
+    api._set_busy(loading=True, phase="loading", target="a/b-GGUF", since=0.0, error="")
+    r = api.load_model_route({"model": "other/model-GGUF"})
+    check("a second load while busy is a 409",
+          getattr(r, "status_code", None) == 409, str(r))
+    api._set_busy(loading=False, phase="", target="", since=0.0, error="")
+
+    # The catalogue is what the menu renders: config order plus anything resident.
+    api._catalogue = _oc2
+    cat = api._catalogue("http://x", "", ["resident/only-GGUF"])
+    ids = [entry["id"] for entry in cat]
+    check("the catalogue lists declared models", len(ids) > 0, str(ids[:3]))
+    check("a resident model missing from config is still offered",
+          "resident/only-GGUF" in ids, str(ids[:5]))
+    check("the catalogue marks the resident one",
+          any(e["resident"] for e in cat if e["id"] == "resident/only-GGUF"))
+
+    # /status must carry the menu and the progress fields the chip reads.
+    _stub([])
+    st = api._busy_snapshot()
+    check("busy snapshot has the fields the chip reads",
+          set(st) >= {"loading", "phase", "target", "error", "elapsed_s"}, str(st))
 finally:
     api._json, api._desktop_app_pid, api._default_model = _oj2, _op2, _od2
+    api._launcher, api._catalogue, api._studio_home = _ol2, _oc2, _osh2
+    api._wait_health = _owh2
+    api._wait_resident = _owr2
+    api.threading.Thread = _othr2
+    api._set_busy(loading=False, phase="", target="", since=0.0, error="")
     _u.urlopen = saved_open
 
 

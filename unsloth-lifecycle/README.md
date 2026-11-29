@@ -120,7 +120,7 @@ It returns `reason: "timeout"`, which is exactly what core's transport verdict a
 
 ```bash
 cd "$HERMES_HOME/plugins/unsloth-lifecycle"
-python tests_regress.py          # 114 checks, exit 1 on any failure
+python tests_regress.py          # 128 checks, exit 1 on any failure
 ```
 
 `tests_regress.py` covers the parsers, URL/endpoint resolution, provider matching, the
@@ -154,9 +154,10 @@ documented home for the defaults), and the dashboard serves the runtime file to 
 
 `/status` carries a `diagnostics` block the chip renders under **Last activity**: the last
 start failure (the same text the classification hook explains a turn with), catalog size and
-how long ago it synced, and when the model was last unloaded. It also polls at 5 s only
-while a model is resident and backs off to 20 s otherwise — two HTTP round-trips plus a
-process probe every 5 s just to learn that nothing changed is pure waste.
+how long ago it synced, and when the model was last unloaded. The interval follows what is actually happening: **1 s** while a load or a backend start is
+in flight, **3 s** when the backend is up, **2 s** when it is down — a poll is ~78 ms of local
+HTTP, so waiting 5 s to notice that Studio finally came up is pure delay, and the whole point
+is to make the menu usable the instant the app appears.
 
 `/status` deliberately probes only `/api/health` and `/api/inference/status` (plus a cached
 process-table lookup). It does **not** call `/v1/models`: that endpoint measured 2,502 ms and
@@ -171,9 +172,22 @@ not auto-load on request. So a backend this plugin starts on its own will 404 ev
 until a model is loaded — and because Hermes falls back down the provider chain, the turn
 still *succeeds*, just not locally. That is silent and expensive, so:
 
-- the chip has an explicit **Load model** action (`POST /load` → Studio's
-  `/api/inference/load` with `model_path`, defaulting to `providers.unsloth.model` or the
-  first declared id). It is manual on purpose: grabbing VRAM on a guess is your call.
+- the chip has a **Load a model** menu listing the catalogue, and picking one loads it.
+  It is manual on purpose: grabbing VRAM on a guess is your call. Two behaviours matter:
+  - **it starts Studio headlessly if nothing is running** (`--api-only`, `CREATE_NO_WINDOW`),
+    so one click goes from "Unsloth closed" to "model resident" with no GUI. Measured on
+    this host: spawn returns instantly, backend healthy in ~14 s.
+  - **it is asynchronous.** Booting Studio plus pulling a GGUF into VRAM is minutes, so
+    `/load` accepts and returns; progress is read back from `/status` (`busy.phase`:
+    `starting` → `waiting` → `loading` → `waiting-resident` → `done`). `done` means the model
+    is in Studio's `loaded` list, not that a 200 came back — the endpoint answers 200
+    immediately while the weights are still streaming.
+  - the menu only offers **chat-capable** models: embedding/TTS/STT/music entries are
+    filtered out (Studio's `task`/`audio_type`, plus name markers, because Studio labels
+    `embeddinggemma` as `text-generation` and does not list the bundled audio models at all).
+  - a model whose weights are only **partly on disk** is refused with an explanation: Studio
+    would turn that "load" into a multi-GB download holding its inference lock (observed: 27
+    minutes, flat VRAM, no files).
 - a **deleted** model cannot be advertised. The catalog sync used to spare the provider's
   selected default from pruning, which cannot tell "deliberately pinned" from "GGUF deleted":
   a removed model stayed in `models:` forever, the picker offered an id that 404s, and the

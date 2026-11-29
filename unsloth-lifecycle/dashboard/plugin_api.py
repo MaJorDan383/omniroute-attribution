@@ -20,11 +20,15 @@ half already does it on demand.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
+import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -73,7 +77,8 @@ def _write_json_atomic(path: Path, data: dict) -> None:
 def _settings() -> dict:
     """Effective plugin settings; falls back to safe defaults on any read failure."""
     out = {"provider": "unsloth", "base_url": _DEFAULT_BASE_URL,
-           "key_env": _DEFAULT_KEY_ENV, "unload_on_switch": True}
+           "key_env": _DEFAULT_KEY_ENV, "unload_on_switch": True,
+           "autostart": True, "ctx_size": 0, "studio_home": ""}
     try:
         from hermes_cli.config import load_config_readonly
 
@@ -86,9 +91,18 @@ def _settings() -> dict:
                     out[key] = str(user[key])
             if "unload_on_switch" in user:
                 out["unload_on_switch"] = _as_bool(user["unload_on_switch"], True)
+            if "autostart" in user:
+                out["autostart"] = _as_bool(user["autostart"], True)
+            if user.get("studio_home"):
+                out["studio_home"] = str(user["studio_home"])
+            if "ctx_size" in user:
+                out["ctx_size"] = _as_ctx_size(user["ctx_size"])
         override = _read_json_file(_PLUGIN_DIR / _OVERRIDE_NAME)
-        if "unload_on_switch" in override:
-            out["unload_on_switch"] = _as_bool(override["unload_on_switch"], out["unload_on_switch"])
+        for flag in ("unload_on_switch", "autostart"):
+            if flag in override:
+                out[flag] = _as_bool(override[flag], out[flag])
+        if "ctx_size" in override:
+            out["ctx_size"] = _as_ctx_size(override["ctx_size"])
         # The provider block wins for the endpoint, matching the agent half.
         prov = (cfg.get("providers") or {}).get(out["provider"]) or {}
         if isinstance(prov, dict):
@@ -255,18 +269,201 @@ def _desktop_app_pid(fresh: bool = False) -> int:
     return found
 
 
-def _loaded_models(root: str, key: str) -> list[str]:
+def _inference_state(root: str, key: str) -> tuple:
+    """``(loaded, loading)`` from Studio: what is resident, and what it is pulling in.
+
+    ``loading`` is authoritative progress that only Studio knows. Ignoring it is how a load
+    gets reported finished while the weights are still streaming -- observed live: the
+    endpoint answered 200 in ~2 s, ``loaded`` was still empty, and Studio had
+    ``"loading": ["AtomicChat/Inkling-2-Mini-Uncensored-GGUF"]`` the whole time.
+    """
     data = _json(f"{root}/api/inference/status", key)
-    if not isinstance(data, dict):
-        return []
-    out = [m for m in (data.get("loaded") or []) if isinstance(m, str) and m.strip()]
-    if not out:
+    data = data if isinstance(data, dict) else {}
+    loaded = [m for m in (data.get("loaded") or []) if isinstance(m, str) and m.strip()]
+    if not loaded:
         # ``loaded`` is authoritative; ``active_model`` is only a fallback for a build
         # that reports it alone (see the agent half).
         active = str(data.get("active_model") or "").strip()
         if active:
-            out = [active]
+            loaded = [active]
+    loading = [m for m in (data.get("loading") or []) if isinstance(m, str) and m.strip()]
+    return loaded, loading
+
+
+def _loaded_models(root: str, key: str) -> list[str]:
+    return _inference_state(root, key)[0]
+
+
+def _as_ctx_size(value: Any) -> int:
+    """Coerce ``ctx_size`` to a plausible token count, or 0 to leave it to Studio."""
+    try:
+        n = int(str(value).strip())
+    except Exception:  # health: allow BLE001
+        return 0
+    return n if 2048 <= n <= (1 << 20) else 0
+
+
+def _launcher():
+    """The shared headless launcher (``../../unsloth_launch.py``).
+
+    Imported by path because this module is loaded by the dashboard host as a flat router,
+    not as part of the plugin package, so a relative import cannot resolve.
+    """
+    name = "unsloth_lifecycle_launch"
+    mod = sys.modules.get(name)
+    if mod is not None:
+        return mod
+    path = _PLUGIN_DIR.parent / "unsloth_launch.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _studio_home():
+    """Studio's install root (the dir containing ``unsloth_studio``), or None."""
+    settings_home = str(_settings().get("studio_home") or "").strip()
+    for cand in (settings_home, os.environ.get("UNSLOTH_STUDIO_HOME"),
+                 os.environ.get("STUDIO_HOME"), str(Path.home() / ".unsloth" / "studio")):
+        if cand and (Path(cand) / "unsloth_studio").is_dir():
+            return Path(cand)
+    return None
+
+
+# Studio's local inventory changes only when models are added or removed, so it is cached
+# and refreshed lazily. Each entry carries ``task``/``audio_type``/``partial``.
+_INVENTORY_TTL_S = 60.0
+_INVENTORY_CACHE: list = []
+_INVENTORY_AT = 0.0
+_NON_CHAT_TASK_HINTS = (
+    "embed", "feature-extraction", "rerank", "classification",
+    "text-to-video", "image-to-video", "video",
+    "text-to-speech", "text-to-audio", "text-to-music",
+    "speech", "audio", "music", "voice",
+)
+_NON_CHAT_NAME_MARKERS = (
+    "embed", "tts", "stt", "whisper", "sensevoice", "chatterbox", "ace-step",
+    "audio.cpp", "vocoder", "clip-", "vae", "musicgen", "diffusion", "rerank",
+)
+
+
+def _inventory(root: str, key: str) -> list:
+    """Studio's local model inventory (cached), or the last good copy on failure."""
+    global _INVENTORY_CACHE, _INVENTORY_AT
+    now = time.monotonic()
+    if _INVENTORY_AT and (now - _INVENTORY_AT) < _INVENTORY_TTL_S:
+        return _INVENTORY_CACHE
+    data = _json(f"{root}/api/models/local", key, 2.0)
+    entries = data.get("models") if isinstance(data, dict) else None
+    if isinstance(entries, list):
+        _INVENTORY_CACHE = entries
+        _INVENTORY_AT = now
+    return _INVENTORY_CACHE
+
+
+def _is_chat_model(entry: Any, model_id: str = "") -> bool:
+    """Can this catalogue entry serve chat completions?
+
+    Both signals are needed. Studio's own metadata is the better one but it is not
+    trustworthy alone -- it labels ``unsloth/embeddinggemma-2-GGUF`` as ``text-generation``,
+    and the bundled audio models (ACE-Step, Chatterbox, SenseVoice, Qwen3-TTS) are not in
+    its inventory at all, so metadata has nothing to say. Name markers catch those. An entry
+    with neither signal counts as chat: hiding a usable model is worse than showing one that
+    fails to load.
+    """
+    if isinstance(entry, dict):
+        if entry.get("partial"):
+            return False                      # half-downloaded; loading it fails
+        if entry.get("audio_type"):
+            return False
+        task = str(entry.get("task") or "").strip().lower()
+        if task and any(hint in task for hint in _NON_CHAT_TASK_HINTS):
+            return False
+    low = (model_id or "").lower()
+    return not any(marker in low for marker in _NON_CHAT_NAME_MARKERS)
+
+
+def _catalogue(root: str, key: str, resident=()) -> list:
+    """Models the chip may load, from the provider's declared catalog.
+
+    The source is ``providers.unsloth.models`` -- what Hermes can be told to use, already
+    pruned of deleted ids by the catalog sync. Studio's full local inventory is deliberately
+    NOT the source: it also carries internals it never chat-serves (``vae_approx``,
+    ``clip-vit-large-patch14``, bare ``ref:...`` handles), which turns the menu into noise.
+    Inventory metadata is consulted only to classify an id.
+
+    The resident model is always included even if it would be filtered: it is real, and the
+    menu has to be able to show what is currently held.
+    """
+    resident = [m for m in (resident or ()) if m]
+    inv = {}
+    for entry in _inventory(root, key):
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+            inv[entry["id"]] = entry
+
+    ids = [m for m in _declared_model_ids(_unsloth_provider())
+           if m in resident or _is_chat_model(inv.get(m), m)]
+    ids += [m for m in resident if m not in ids]
+
+    seen = set()
+    out = []
+    for mid in ids:
+        if mid in seen:
+            continue
+        seen.add(mid)
+        entry = inv.get(mid) or {}
+        out.append({
+            "id": mid,
+            "label": str(entry.get("display_name") or mid),
+            "resident": mid in resident,
+        })
     return out
+
+
+def _health_ok(root: str, key: str) -> bool:
+    data = _json(f"{root}/api/health", key)
+    return isinstance(data, dict) and data.get("status") == "healthy"
+
+
+def _wait_health(root: str, key: str, deadline_s: float = 180.0) -> bool:
+    """Wait for a freshly spawned backend to answer, or give up. Polls fast, then backs off."""
+    end = time.monotonic() + deadline_s
+    delay = 0.25
+    while time.monotonic() < end:
+        if _health_ok(root, key):
+            return True
+        time.sleep(delay)
+        delay = min(delay * 1.6, 3.0)
+    return False
+
+
+# One load at a time, tracked so the chip can show progress and never double-spawns.
+_BUSY: dict = {"loading": False, "phase": "", "target": "", "since": 0.0, "error": ""}
+_BUSY_LOCK = threading.Lock()
+
+
+def _set_busy(**fields) -> None:
+    with _BUSY_LOCK:
+        _BUSY.update(fields)
+
+
+def _busy_snapshot() -> dict:
+    with _BUSY_LOCK:
+        snap = dict(_BUSY)
+    if snap["loading"] and snap["since"]:
+        snap["elapsed_s"] = round(time.time() - snap["since"], 1)
+    else:
+        snap["elapsed_s"] = 0.0
+    return snap
+
+
+def _busy_merged(studio_loading=()) -> dict:
+    """Our own load bookkeeping, or Studio's, whichever says work is in flight."""
+    snap = _busy_snapshot()
+    if not snap["loading"] and studio_loading:
+        snap.update(loading=True, phase="loading", target=str(studio_loading[0]), error="")
+    return snap
 
 
 # ── routes ──────────────────────────────────────────────────────────────────
@@ -281,7 +478,7 @@ def status() -> dict:
 
     health = _json(f"{root}/api/health", key)
     up = isinstance(health, dict) and health.get("status") == "healthy"
-    loaded = _loaded_models(root, key) if up else []
+    loaded, studio_loading = _inference_state(root, key) if up else ([], [])
     app_pid = _desktop_app_pid()
 
     configured_model, default_model, default_stale = _resolve_target(_unsloth_provider(), loaded)
@@ -303,6 +500,14 @@ def status() -> dict:
         "base_url": base_url,
         "loaded": loaded,
         "model": loaded[0] if loaded else "",
+        # The chip's Load menu is built from this, so it can only ever offer models the
+        # config still declares (i.e. ones the catalog sync did not prune as deleted).
+        "models": _catalogue(root, key, loaded),
+        # Studio's own loading list wins over our bookkeeping: a load started in the GUI (or
+        # one whose POST returned early) still shows as progress instead of "nothing happening".
+        "studio_loading": studio_loading,
+        "busy": _busy_merged(studio_loading),
+        "can_start": bool(settings["autostart"]),
         # While the app owns the backend the chip must not offer a destructive unload:
         # the model there is the app's, not Hermes's.
         "app_pid": app_pid,
@@ -429,54 +634,172 @@ def _declared_model_ids(prov: dict) -> list:
     return []
 
 
+def _wait_resident(root: str, key: str, model: str, deadline_s: float = _LOAD_TIMEOUT) -> bool:
+    """Wait until *model* is actually in Studio's ``loaded`` list.
+
+    Idle strikes end it early: if Studio reports neither a load in flight nor anything
+    resident for several consecutive checks, the load died rather than being slow. One idle
+    reading would race a just-accepted load that has not been recorded yet.
+    """
+    end = time.monotonic() + deadline_s
+    idle = 0
+    while time.monotonic() < end:
+        loaded, loading = _inference_state(root, key)
+        if model in loaded:
+            return True
+        idle = idle + 1 if (not loading and not loaded) else 0
+        if idle >= 6:
+            return False
+        time.sleep(1.5)
+    return False
+
+
+def _load_worker(root: str, key: str, model: str, allow_start: bool, ctx_size: int) -> None:
+    """Start the backend if needed, then load *model*. Runs off the request thread.
+
+    Both halves of this are slow -- booting Studio takes tens of seconds and pulling a large
+    GGUF into VRAM takes minutes -- so the route returns immediately and the chip watches
+    ``/status`` for ``busy.phase`` instead of holding an HTTP request open.
+    """
+    try:
+        if not _health_ok(root, key):
+            if not allow_start:
+                _set_busy(loading=False, phase="error",
+                          error="backend is not running and autostart is off")
+                return
+            _set_busy(phase="starting")
+            home = _studio_home()
+            if home is None:
+                _set_busy(loading=False, phase="error",
+                          error="could not find the Unsloth Studio install")
+                return
+            port = _launcher().DEFAULT_PORT
+            parsed = urllib.parse.urlparse(root)
+            if parsed.port:
+                port = parsed.port
+            # Never spawn a duplicate: something may already hold the port and be booting,
+            # and Studio's --api-only does not abort on an existing instance -- it silently
+            # binds 8889 and Hermes never talks to it.
+            if not _launcher().port_open(parsed.hostname or "127.0.0.1", port):
+                ok, err = _launcher().spawn_server(home, port, ctx_size)
+                if not ok:
+                    _set_busy(loading=False, phase="error", error=f"could not start: {err}")
+                    return
+            _set_busy(phase="waiting")
+            if not _wait_health(root, key):
+                _set_busy(loading=False, phase="error",
+                          error="the backend did not come up in time")
+                return
+
+        _set_busy(phase="loading")
+        body = json.dumps({"model_path": model}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{root}/api/inference/load", data=body, method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"})
+        if key:
+            req.add_header("Authorization", f"Bearer {key}")
+        try:
+            with urllib.request.urlopen(req, timeout=_LOAD_TIMEOUT) as resp:
+                if resp.status != 200:
+                    _set_busy(loading=False, phase="error",
+                              error=f"load returned {resp.status}")
+                    return
+        except urllib.error.HTTPError as exc:
+            _set_busy(loading=False, phase="error", error=f"load refused ({exc.code})")
+            return
+        except Exception as exc:  # health: allow BLE001
+            _set_busy(loading=False, phase="error", error=f"{type(exc).__name__}")
+            return
+
+        # A 200 only means Studio ACCEPTED the load. Reporting done here was wrong: measured
+        # live, the endpoint answered in ~2 s while Studio still had
+        # ``"loading": ["AtomicChat/Inkling-2-Mini-Uncensored-GGUF"]`` and ``loaded: []``.
+        # Done means resident, so wait for the model to actually appear.
+        _set_busy(phase="waiting-resident")
+        if not _wait_resident(root, key, model):
+            _set_busy(loading=False, phase="error",
+                      error="the load was accepted but the model never became resident")
+            return
+        _set_busy(loading=False, phase="done", error="")
+    except Exception as exc:  # health: allow BLE001
+        _set_busy(loading=False, phase="error", error=f"{type(exc).__name__}: {exc}"[:200])
+
+
 @router.post("/load")
 def load_model_route(payload: dict) -> Any:
-    """Load a model into Studio.
+    """Load a chosen catalogue model, starting the backend headlessly first if needed.
 
-    Starting the backend is not the same as serving: Studio answers ``/v1/chat/completions``
-    with 404 while nothing is resident, so a backend this plugin started will 404 every turn
-    until a model is loaded. This is deliberately a manual action -- grabbing VRAM on a guess
-    is the user's call, not the plugin's.
+    Two things this exists for. Studio answers ``/v1/chat/completions`` with 404 while
+    nothing is resident, so a backend this plugin started 404s every turn until a model is
+    loaded. And the user should be able to go from "Unsloth is not even running" to "my
+    model is resident" with one click, without the GUI app: the spawn is ``--api-only``.
+
+    Loading stays a deliberate action -- grabbing VRAM on a guess is the user's call -- but
+    it is additive and safe even when the desktop app owns the backend, so there is no
+    ownership guard here. Unload is the destructive one and keeps its guard.
     """
     settings = _settings()
     root = _api_root(str(settings["base_url"]))
     key = _api_key(str(settings["key_env"]))
 
-    health = _json(f"{root}/api/health", key)
-    if not (isinstance(health, dict) and health.get("status") == "healthy"):
-        return {"ok": False, "error": "backend is not running; the next turn will start it"}
-
-    # Loading is ADDITIVE and safe even when the desktop app owns the backend: it cannot
-    # interrupt anything the app is doing, and the app's UI shows the model it now serves.
-    # (Unload stays guarded -- that one is destructive.) The only real refusal is "there is
-    # already something resident", which is a no-op rather than an error.
-    model = str(payload.get("model") or "").strip() or _default_model(root, key)
+    model = str(payload.get("model") or "").strip()
+    resident = _loaded_models(root, key) if _health_ok(root, key) else []
+    if not model:
+        model = _default_model(root, key)
     if not model:
         return JSONResponse(status_code=400,
-                            content={"ok": False, "error": "no model to load (none configured)"})
+                            content={"ok": False, "error": "no model given and none configured"})
 
-    resident = _loaded_models(root, key)
+    known = [entry["id"] for entry in _catalogue(root, key, resident)]
+    if known and model not in known:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": f"{model} is not in the catalog",
+                     "models": known})
+
+    # Studio will happily accept a load for a model whose weights are missing and turn it
+    # into a multi-gigabyte download that holds its inference lock for tens of minutes --
+    # observed live: a 27-minute "load" with flat VRAM and no local files. Say so instead.
+    inv_entry = {}
+    for entry in _inventory(root, key):
+        if isinstance(entry, dict) and entry.get("id") == model:
+            inv_entry = entry
+            break
+    if inv_entry.get("partial"):
+        return JSONResponse(
+            status_code=409,
+            content={"ok": False,
+                     "error": f"{model} is only partially on disk — loading it would download "
+                              "the rest and hold Unsloth busy. Finish the download in Studio first."})
+
     if resident and resident[0] == model:
         return {"ok": True, "loaded": model, "note": "already loaded"}
 
-    app_owned = bool(_desktop_app_pid(fresh=True))
+    with _BUSY_LOCK:
+        if _BUSY["loading"]:
+            # Copy the dict rather than calling _busy_snapshot(): that helper takes this
+            # same lock, and a plain Lock is not reentrant, so calling it here deadlocked
+            # the route thread on the second click.
+            busy_now = dict(_BUSY)
+        else:
+            busy_now = None
+            _BUSY.update(loading=True, phase="starting", target=model,
+                         since=time.time(), error="")
+    if busy_now is not None:
+        return JSONResponse(
+            status_code=409,
+            content={"ok": False, "error": f"already loading {busy_now['target']}",
+                     "busy": busy_now})
 
-    body = json.dumps({"model_path": model}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{root}/api/inference/load", data=body, method="POST",
-        headers={"Content-Type": "application/json", "Accept": "application/json"})
-    if key:
-        req.add_header("Authorization", f"Bearer {key}")
-    try:
-        with urllib.request.urlopen(req, timeout=_LOAD_TIMEOUT) as resp:
-            if resp.status != 200:
-                return {"ok": False, "error": f"load returned {resp.status}"}
-    except urllib.error.HTTPError as exc:
-        return {"ok": False, "error": f"load refused ({exc.code})"}
-    except Exception as exc:  # health: allow BLE001
-        return {"ok": False, "error": type(exc).__name__}
-
-    return {"ok": True, "loaded": model, "app_owned": app_owned}
+    allow_start = _as_bool(payload.get("start"), bool(settings["autostart"]))
+    ctx_size = _as_ctx_size(settings.get("ctx_size"))
+    threading.Thread(target=_load_worker, args=(root, key, model, allow_start, ctx_size),
+                     name="unsloth-load", daemon=True).start()
+    return {"ok": True, "accepted": True, "target": model,
+            # A resident model is not the test: a live backend with the WRONG model loaded
+            # needs a swap, not a start. Observed live -- this reported True while the
+            # backend was up and healthy.
+            "starting_backend": not _health_ok(root, key) and allow_start}
 
 
 @router.post("/settings")
