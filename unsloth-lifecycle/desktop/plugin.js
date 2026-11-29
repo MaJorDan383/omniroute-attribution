@@ -324,7 +324,9 @@ function UnslothChip({ ctx }) {
           !(state.models || []).length
             ? jsx('div', {
               className: NOTE,
-              children: 'No models in the catalog yet — open Studio once so the agent half can sync them.'
+              // The list comes from providers.unsloth.models, so a closed Studio is not the
+              // reason it would be empty -- say what is actually true.
+              children: 'No models configured for the unsloth provider yet. The plugin fills this from Studio the first time it runs; you can also add ids to providers.unsloth.models.'
             })
             : null,
           // /load returns on accept, so this is the only truthful progress signal.

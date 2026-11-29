@@ -120,7 +120,7 @@ It returns `reason: "timeout"`, which is exactly what core's transport verdict a
 
 ```bash
 cd "$HERMES_HOME/plugins/unsloth-lifecycle"
-python tests_regress.py          # 128 checks, exit 1 on any failure
+python tests_regress.py          # 130 checks, exit 1 on any failure
 ```
 
 `tests_regress.py` covers the parsers, URL/endpoint resolution, provider matching, the
@@ -172,6 +172,11 @@ not auto-load on request. So a backend this plugin starts on its own will 404 ev
 until a model is loaded — and because Hermes falls back down the provider chain, the turn
 still *succeeds*, just not locally. That is silent and expensive, so:
 
+- the menu's model list comes from `providers.unsloth.models`, **not** from a running
+  Studio: it works with the app closed. Studio's `/api/models/local` is consulted only to
+  classify an id (chat vs embedding/TTS/STT), and is skipped entirely while the backend is
+  down so a closed app costs no HTTP per poll (cached 5 min otherwise; one call measured
+  ~1.4 s).
 - the chip has a **Load a model** menu listing the catalogue, and picking one loads it.
   It is manual on purpose: grabbing VRAM on a guess is your call. Two behaviours matter:
   - **it starts Studio headlessly if nothing is running** (`--api-only`, `CREATE_NO_WINDOW`),

@@ -461,7 +461,7 @@ def _stub(resident, healthy=True, app_pid=0, default_model="a/b-GGUF", capture=N
     api._json = _json
     api._desktop_app_pid = lambda *a, **k: app_pid
     api._default_model = lambda root, key: default_model
-    api._catalogue = lambda root=None, key=None, resident=(): [
+    api._catalogue = lambda root=None, key=None, resident=(), studio_up=True: [
         {"id": m, "label": m, "resident": m in list(resident)} for m in models]
     _u.urlopen = _open
     api._wait_resident = lambda *a, **k: True
@@ -601,6 +601,19 @@ try:
           "resident/only-GGUF" in ids, str(ids[:5]))
     check("the catalogue marks the resident one",
           any(e["resident"] for e in cat if e["id"] == "resident/only-GGUF"))
+
+    # The list must NOT depend on Studio running: it comes from providers.unsloth.models.
+    # Inventory is only a classifier, so a closed backend makes no call at all -- otherwise
+    # every poll while Studio is shut would wait out the request timeout.
+    calls = []
+    _oj5 = api._json
+    api._json = lambda *a, **k: (calls.append(a[0]), None)[1]
+    try:
+        closed_cat = api._catalogue("http://127.0.0.1:8888", "", [], studio_up=False)
+        check("catalogue works with Studio closed", len(closed_cat) > 0, str(len(closed_cat)))
+        check("catalogue makes no HTTP call while Studio is closed", calls == [], str(calls))
+    finally:
+        api._json = _oj5
 
     # /status must carry the menu and the progress fields the chip reads.
     _stub([])

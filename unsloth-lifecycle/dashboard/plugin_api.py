@@ -332,8 +332,9 @@ def _studio_home():
 
 
 # Studio's local inventory changes only when models are added or removed, so it is cached
+# for five minutes (one /api/models/local call measured ~1.4 s: too slow to pay per poll).
 # and refreshed lazily. Each entry carries ``task``/``audio_type``/``partial``.
-_INVENTORY_TTL_S = 60.0
+_INVENTORY_TTL_S = 300.0
 _INVENTORY_CACHE: list = []
 _INVENTORY_AT = 0.0
 _NON_CHAT_TASK_HINTS = (
@@ -384,7 +385,7 @@ def _is_chat_model(entry: Any, model_id: str = "") -> bool:
     return not any(marker in low for marker in _NON_CHAT_NAME_MARKERS)
 
 
-def _catalogue(root: str, key: str, resident=()) -> list:
+def _catalogue(root: str, key: str, resident=(), studio_up: bool = True) -> list:
     """Models the chip may load, from the provider's declared catalog.
 
     The source is ``providers.unsloth.models`` -- what Hermes can be told to use, already
@@ -398,9 +399,13 @@ def _catalogue(root: str, key: str, resident=()) -> list:
     """
     resident = [m for m in (resident or ()) if m]
     inv = {}
-    for entry in _inventory(root, key):
-        if isinstance(entry, dict) and isinstance(entry.get("id"), str):
-            inv[entry["id"]] = entry
+    # Inventory is a classifier only, never the source: the list itself comes from config,
+    # so the menu works with Studio closed. Probing it while down would just burn the
+    # request timeout on every poll for nothing.
+    if studio_up:
+        for entry in _inventory(root, key):
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                inv[entry["id"]] = entry
 
     ids = [m for m in _declared_model_ids(_unsloth_provider())
            if m in resident or _is_chat_model(inv.get(m), m)]
@@ -502,7 +507,7 @@ def status() -> dict:
         "model": loaded[0] if loaded else "",
         # The chip's Load menu is built from this, so it can only ever offer models the
         # config still declares (i.e. ones the catalog sync did not prune as deleted).
-        "models": _catalogue(root, key, loaded),
+        "models": _catalogue(root, key, loaded, up),
         # Studio's own loading list wins over our bookkeeping: a load started in the GUI (or
         # one whose POST returned early) still shows as progress instead of "nothing happening".
         "studio_loading": studio_loading,
@@ -743,14 +748,15 @@ def load_model_route(payload: dict) -> Any:
     key = _api_key(str(settings["key_env"]))
 
     model = str(payload.get("model") or "").strip()
-    resident = _loaded_models(root, key) if _health_ok(root, key) else []
+    studio_up = _health_ok(root, key)
+    resident = _loaded_models(root, key) if studio_up else []
     if not model:
         model = _default_model(root, key)
     if not model:
         return JSONResponse(status_code=400,
                             content={"ok": False, "error": "no model given and none configured"})
 
-    known = [entry["id"] for entry in _catalogue(root, key, resident)]
+    known = [entry["id"] for entry in _catalogue(root, key, resident, studio_up)]
     if known and model not in known:
         return JSONResponse(
             status_code=400,
