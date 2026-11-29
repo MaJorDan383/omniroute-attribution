@@ -379,6 +379,83 @@ finally:
         RUNTIME.write_bytes(_rt_before)
     ul._SETTINGS_CACHE = None
 
+
+print("\n== autostart pins a context Hermes will accept ==")
+# Hermes refuses a served context under 64000 tokens. Studio otherwise lets llama-server
+# use the model's native length, and a 60,160-token GGUF made every turn fail. Studio
+# honours LLAMA_ARG_CTX_SIZE ("kept by the launch"), so the spawn env can pin it.
+check("default ctx_size is at least Hermes' 64K floor",
+      ul._as_ctx_size(ul._read_settings().get("ctx_size")) >= 64000,
+      str(ul._read_settings().get("ctx_size")))
+
+for raw, want in ((65536, 65536), ("131072", 131072), (0, 0), ("0", 0),
+                  (-5, 0), ("nonsense", 0), (None, 0), (512, 0), (1 << 21, 0)):
+    check(f"_as_ctx_size({raw!r}) -> {want}", ul._as_ctx_size(raw) == want)
+
+_base_settings = ul._read_settings()
+_orig_read = ul._read_settings
+try:
+    ul._read_settings = lambda: {**_base_settings, "ctx_size": 65536}
+    ul._SETTINGS_CACHE = None
+    env = ul._ctx_env()
+    check("spawn env pins LLAMA_ARG_CTX_SIZE", env.get("LLAMA_ARG_CTX_SIZE") == "65536", str(env))
+
+    ul._read_settings = lambda: {**_base_settings, "ctx_size": 0}
+    ul._SETTINGS_CACHE = None
+    check("ctx_size 0 leaves it to Studio", ul._ctx_env() == {}, str(ul._ctx_env()))
+finally:
+    ul._read_settings = _orig_read
+    ul._SETTINGS_CACHE = None
+
+
+print("\n== POST /load (a started backend is not a serving one) ==")
+# Studio answers /v1/chat/completions with 404 while nothing is resident, so a backend this
+# plugin started 404s every turn until a model is loaded -- and the turn silently falls back
+# to another provider. The chip offers an explicit load instead of grabbing VRAM on a guess.
+_oj2, _op2 = api._json, api._desktop_app_pid
+try:
+    api._desktop_app_pid = lambda *a, **k: 4321
+    r = api.load_model_route({})
+    check("load refuses while the app owns the backend", getattr(r, "status_code", None) == 409)
+
+    api._desktop_app_pid = lambda *a, **k: 0
+    api._json = lambda url, key, timeout=2.5: None
+    r = api.load_model_route({})
+    check("load declines when the backend is down", r.get("ok") is False)
+
+    api._json = lambda url, key, timeout=2.5: {"status": "healthy"}
+    _orig_default = api._default_model
+    api._default_model = lambda root, key: ""
+    r = api.load_model_route({})
+    check("load without any configured model is a 400", getattr(r, "status_code", None) == 400)
+    api._default_model = _orig_default
+
+    # Drive the real request path against a stub opener: prove the body is model_path.
+    import urllib.request as _u
+    sent = {}
+
+    class _Resp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    _orig_urlopen = _u.urlopen
+    def _fake_urlopen(req, timeout=None):
+        sent["url"] = req.full_url
+        sent["body"] = req.data
+        return _Resp()
+    _u.urlopen = _fake_urlopen
+    try:
+        r = api.load_model_route({})
+        check("load posts model_path to /api/inference/load",
+              sent.get("url", "").endswith("/api/inference/load")
+              and b"model_path" in (sent.get("body") or b""), str(sent.get("url")))
+        check("load reports success", r.get("ok") is True, str(r))
+    finally:
+        _u.urlopen = _orig_urlopen
+finally:
+    api._json, api._desktop_app_pid = _oj2, _op2
+
 print()
 if fails:
     print("FAILURES:", fails)

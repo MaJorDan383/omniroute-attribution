@@ -80,6 +80,7 @@ function UnslothChip({ ctx }) {
     refetchInterval: pollMs
   })
   const [busyUnload, setBusy] = useState(false)
+  const [busyLoad, setBusyLoad] = useState(false)
   const [notice, setNotice] = useState('')
   // Bounded poll + unmount safety: a plugin reload during an unload otherwise
   // leaves timers writing into a disposed component.
@@ -158,6 +159,26 @@ function UnslothChip({ ctx }) {
         if (!aliveRef.current) return
         setBusy(false)
         setNotice(err && err.message ? err.message : 'unload failed')
+        status.refetch()
+      })
+  }
+
+  const load = () => {
+    setBusyLoad(true)
+    setNotice('')
+    // Loading writes weights to VRAM and can take minutes; the bridge default is 30 s.
+    ctx
+      .rest('/load', { method: 'POST', body: {}, timeoutMs: 620000 })
+      .then((result) => {
+        if (!aliveRef.current) return
+        setBusyLoad(false)
+        if (result && result.ok === false) setNotice(result.error || 'load failed')
+        status.refetch()
+      })
+      .catch((err) => {
+        if (!aliveRef.current) return
+        setBusyLoad(false)
+        setNotice(err && err.message ? err.message : 'load failed')
         status.refetch()
       })
   }
@@ -242,6 +263,29 @@ function UnslothChip({ ctx }) {
               })
             ]
           })(),
+          jsx(DropdownMenuSeparator, {}),
+          jsx('div', { className: MENU_LABEL, children: 'Load' }),
+          jsx(DropdownMenuItem, {
+            disabled: busyLoad || state.app_owned || !up || Boolean(loaded.length),
+            onSelect: () => load(),
+            children: [
+              jsx(Codicon, {
+                name: busyLoad ? 'sync' : 'play',
+                spinning: Boolean(busyLoad),
+                className: 'mr-2 text-xs'
+              }),
+              busyLoad ? 'Loading…' : 'Load model'
+            ]
+          }),
+          // Starting the backend is not the same as serving: Studio answers
+          // /v1/chat/completions with 404 while nothing is resident, so a turn silently
+          // falls back to another provider. Say it plainly.
+          !loaded.length && up && !state.app_owned
+            ? jsx('div', {
+              className: NOTE,
+              children: 'Nothing is resident, so Unsloth turns 404 and fall back to another provider. Load a model to use this backend.'
+            })
+            : null,
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Free VRAM now' }),
           jsx(DropdownMenuItem, {

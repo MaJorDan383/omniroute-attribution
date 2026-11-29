@@ -120,7 +120,7 @@ It returns `reason: "timeout"`, which is exactly what core's transport verdict a
 
 ```bash
 cd "$HERMES_HOME/plugins/unsloth-lifecycle"
-python tests_regress.py          # 86 checks, exit 1 on any failure
+python tests_regress.py          # 103 checks, exit 1 on any failure
 ```
 
 `tests_regress.py` covers the parsers, URL/endpoint resolution, provider matching, the
@@ -157,6 +157,35 @@ start failure (the same text the classification hook explains a turn with), cata
 how long ago it synced, and when the model was last unloaded. It also polls at 5 s only
 while a model is resident and backs off to 20 s otherwise — two HTTP round-trips plus a
 process probe every 5 s just to learn that nothing changed is pure waste.
+
+## A started backend is not a serving one
+
+Studio answers `/v1/chat/completions` with **404 while no model is resident**, and it does
+not auto-load on request. So a backend this plugin starts on its own will 404 every turn
+until a model is loaded — and because Hermes falls back down the provider chain, the turn
+still *succeeds*, just not locally. That is silent and expensive, so:
+
+- the chip has an explicit **Load model** action (`POST /load` → Studio's
+  `/api/inference/load` with `model_path`, defaulting to `providers.unsloth.model` or the
+  first declared id). It is manual on purpose: grabbing VRAM on a guess is your call.
+- the menu says so plainly while nothing is resident: *"Unsloth turns 404 and fall back to
+  another provider."*
+- `/load` refuses with 409 while the desktop app owns the backend — that model is the app's
+  to pick.
+
+Loading is slow by nature, so the route allows 600 s and the chip passes an explicit
+`timeoutMs` rather than the bridge's 30 s default.
+
+## Pinning a context Hermes will accept
+
+Hermes refuses a served context below **64000** tokens. Studio otherwise lets llama-server
+use the model's native length — a 60,160-token GGUF made *every* turn fail validation. Studio
+reads `LLAMA_ARG_CTX_SIZE` and keeps it across the launch, so autostart pins it:
+
+- setting `ctx_size` (default **65536**) → passed as `LLAMA_ARG_CTX_SIZE` on spawn;
+  `0` leaves the choice to Studio. Only applies to a server this plugin starts.
+- verified live: with the pin in place the turn that previously failed with the 64K error
+  ran through.
 
 ## Verification
 

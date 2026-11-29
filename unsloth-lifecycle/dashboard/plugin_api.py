@@ -41,6 +41,8 @@ _PROBE_TIMEOUT = 2.5
 # Studio documents a 160s teardown for a 600 GB GGUF; a shorter cap would report a
 # failure while the unload was still progressing.
 _UNLOAD_TIMEOUT = 200.0
+# Loading is slow by nature (weights to VRAM); the client budget matches.
+_LOAD_TIMEOUT = 600.0
 
 # Handoff files, one writer each. Hermes' config lock is a process-local RLock, so this
 # half writing config.yaml while the agent might also write it could lose either change.
@@ -362,6 +364,86 @@ def unload() -> Any:
 
 
 _TOGGLE_KEYS = ("unload_on_switch", "autostart")
+
+
+def _default_model(root: str, key: str) -> str:
+    """The model Hermes would ask for: its configured default, else the first declared."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        prov = ((load_config_readonly() or {}).get("providers") or {}).get("unsloth") or {}
+        pinned = str(prov.get("model") or "").strip()
+        if pinned:
+            return pinned
+        declared = _declared_model_ids(prov)
+        if declared:
+            return declared[0]
+    except Exception:  # health: allow BLE001
+        pass
+    return ""
+
+
+def _declared_model_ids(prov: dict) -> list:
+    models = prov.get("models") if isinstance(prov, dict) else None
+    if isinstance(models, dict):
+        return [k for k in models if isinstance(k, str) and k.strip()]
+    if isinstance(models, list):
+        out = []
+        for entry in models:
+            if isinstance(entry, str) and entry.strip():
+                out.append(entry)
+            elif isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                out.append(entry["id"])
+        return out
+    if isinstance(models, str) and models.strip():
+        return [p.strip() for p in models.split(",") if p.strip()]
+    return []
+
+
+@router.post("/load")
+def load_model_route(payload: dict) -> Any:
+    """Load a model into Studio.
+
+    Starting the backend is not the same as serving: Studio answers ``/v1/chat/completions``
+    with 404 while nothing is resident, so a backend this plugin started will 404 every turn
+    until a model is loaded. This is deliberately a manual action -- grabbing VRAM on a guess
+    is the user's call, not the plugin's.
+    """
+    settings = _settings()
+    root = _api_root(str(settings["base_url"]))
+    key = _api_key(str(settings["key_env"]))
+
+    if _desktop_app_pid(fresh=True):
+        return JSONResponse(
+            status_code=409,
+            content={"ok": False, "app_owned": True,
+                     "error": "The Unsloth desktop app owns this backend - load the model in Studio."})
+
+    health = _json(f"{root}/api/health", key)
+    if not (isinstance(health, dict) and health.get("status") == "healthy"):
+        return {"ok": False, "error": "backend is not running; the next turn will start it"}
+
+    model = str(payload.get("model") or "").strip() or _default_model(root, key)
+    if not model:
+        return JSONResponse(status_code=400,
+                            content={"ok": False, "error": "no model to load (none configured)"})
+
+    body = json.dumps({"model_path": model}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{root}/api/inference/load", data=body, method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json"})
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    try:
+        with urllib.request.urlopen(req, timeout=_LOAD_TIMEOUT) as resp:
+            if resp.status != 200:
+                return {"ok": False, "error": f"load returned {resp.status}"}
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "error": f"load refused ({exc.code})"}
+    except Exception as exc:  # health: allow BLE001
+        return {"ok": False, "error": type(exc).__name__}
+
+    return {"ok": True, "loaded": model, "diagnostics": ""}
 
 
 @router.post("/settings")
