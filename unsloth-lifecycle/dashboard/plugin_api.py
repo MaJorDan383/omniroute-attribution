@@ -284,7 +284,7 @@ def status() -> dict:
     loaded = _loaded_models(root, key) if up else []
     app_pid = _desktop_app_pid()
 
-    default_model = _default_model(root, key)
+    configured_model, default_model, default_stale = _resolve_target(root, key)
     runtime = _read_json_file(_PLUGIN_DIR / _RUNTIME_NAME)
     diagnostics = {
         "last_start_error": str(runtime.get("last_start_error") or ""),
@@ -313,6 +313,10 @@ def status() -> dict:
         # resident model is a DIFFERENT one, which is the common case (Studio keeps whatever
         # was last picked) and used to leave the button permanently dead.
         "default_model": default_model,
+        # Non-empty configured id that the server cannot serve: it was deleted, and
+        # Hermes will keep requesting it until the default is repointed.
+        "configured_model": configured_model,
+        "default_stale": default_stale,
         "diagnostics": diagnostics,
         "checked_at": time.time(),
     }
@@ -371,21 +375,54 @@ def unload() -> Any:
 _TOGGLE_KEYS = ("unload_on_switch", "autostart")
 
 
-def _default_model(root: str, key: str) -> str:
-    """The model Hermes would ask for: its configured default, else the first declared."""
+def _unsloth_provider() -> dict:
     try:
         from hermes_cli.config import load_config_readonly
 
-        prov = ((load_config_readonly() or {}).get("providers") or {}).get("unsloth") or {}
-        pinned = str(prov.get("model") or "").strip()
-        if pinned:
-            return pinned
-        declared = _declared_model_ids(prov)
-        if declared:
-            return declared[0]
+        prov = ((load_config_readonly() or {}).get("providers") or {}).get("unsloth")
+        return prov if isinstance(prov, dict) else {}
     except Exception:  # health: allow BLE001
-        pass
-    return ""
+        return {}
+
+
+def _live_catalog(root: str, key: str) -> list:
+    """Model ids the server actually serves right now (empty when it is down)."""
+    data = _json(f"{root}/v1/models", key)
+    out = []
+    for entry in (data or {}).get("data") or []:
+        if isinstance(entry, dict):
+            mid = entry.get("id")
+            if isinstance(mid, str) and mid.strip():
+                out.append(mid)
+    return out
+
+
+def _resolve_target(root: str, key: str) -> tuple:
+    """Resolve ``(configured, chosen, stale)`` -- what to load, and whether config is lying.
+
+    Hermes always requests ``providers.unsloth.model``, but that pin can outlive the model:
+    delete the GGUF and the config still names it, so the picker and this chip keep
+    advertising something unloadable. The live catalog is the only proof of what can be
+    served, so a configured id that is not in it is reported as stale and replaced by a
+    model that does exist.
+    """
+    prov = _unsloth_provider()
+    configured = str(prov.get("model") or "").strip()
+    live = _live_catalog(root, key)
+    if not live:
+        # Server down: nothing to verify against, so honour config as-is.
+        declared = _declared_model_ids(prov)
+        return configured, (configured or (declared[0] if declared else "")), False
+    if configured and configured in live:
+        return configured, configured, False
+    declared = [m for m in _declared_model_ids(prov) if m in live]
+    chosen = declared[0] if declared else live[0]
+    return configured, chosen, bool(configured)
+
+
+def _default_model(root: str, key: str) -> str:
+    """The model a load would actually target (never an id the server cannot serve)."""
+    return _resolve_target(root, key)[1]
 
 
 def _declared_model_ids(prov: dict) -> list:

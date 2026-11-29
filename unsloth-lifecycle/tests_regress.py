@@ -485,6 +485,61 @@ finally:
     api._json, api._desktop_app_pid, api._default_model = _oj2, _op2, _od2
     _u.urlopen = saved_open
 
+
+print("\n== a deleted model must not survive in the picker ==")
+# The catalog sync used to spare the provider's SELECTED default from pruning, so a model
+# whose GGUF was deleted stayed advertised forever -- the picker offered an id that 404s and
+# the chip reported it as "what Hermes asks for". Reported live: a removed LFM2.5-24B kept
+# appearing although the server listed 9 other models and not it.
+import hermes_cli.config as _cm
+_saved_load, _saved_save = _cm.load_config, _cm.save_config
+_orig_live = ul._live_model_ids
+try:
+    fake_cfg = {"providers": {"unsloth": {
+        "model": "gone/model-GGUF",
+        "models": {"gone/model-GGUF": {}, "live/ok-GGUF": {}},
+    }}}
+    ul._live_model_ids = lambda *a, **k: ["live/ok-GGUF"]
+    _cm.load_config = lambda: fake_cfg
+    _cm.save_config = lambda cfg, **k: None
+    ul._sync_models("http://127.0.0.1:8888/v1", "", "unsloth")
+    kept = list(fake_cfg["providers"]["unsloth"]["models"])
+    check("a deleted pinned default is pruned", "gone/model-GGUF" not in kept, str(kept))
+    check("the served model survives the rewrite", "live/ok-GGUF" in kept, str(kept))
+finally:
+    _cm.load_config, _cm.save_config = _saved_load, _saved_save
+    ul._live_model_ids = _orig_live
+
+print("\n== the chip never names an unservable model ==")
+_oj3 = api._json
+_op3 = api._unsloth_provider
+try:
+    def _cat(ids):
+        def _j(url, key, timeout=2.5):
+            if url.endswith("/v1/models"):
+                return {"data": [{"id": i} for i in ids]}
+            return None
+        api._json = _j
+
+    _cat(["live/a-GGUF", "live/b-GGUF"])
+    api._unsloth_provider = lambda: {"model": "gone/x-GGUF", "models": {"gone/x-GGUF": {}}}
+    configured, chosen, stale = api._resolve_target("http://x", "")
+    check("a stale configured default is flagged", stale is True, str((configured, chosen, stale)))
+    check("a servable model is chosen instead", chosen == "live/a-GGUF", chosen)
+
+    api._unsloth_provider = lambda: {"model": "live/b-GGUF"}
+    configured, chosen, stale = api._resolve_target("http://x", "")
+    check("a served configured default is honoured", chosen == "live/b-GGUF" and stale is False)
+
+    _cat([])   # server down: nothing to verify against
+    api._unsloth_provider = lambda: {"model": "gone/x-GGUF"}
+    configured, chosen, stale = api._resolve_target("http://x", "")
+    check("with no live catalog, config is honoured as-is",
+          chosen == "gone/x-GGUF" and stale is False, str((chosen, stale)))
+finally:
+    api._json = _oj3
+    api._unsloth_provider = _op3
+
 print()
 if fails:
     print("FAILURES:", fails)

@@ -247,6 +247,14 @@ function UnslothChip({ ctx }) {
           (() => {
             const d = state.diagnostics || {}
             const rows = []
+            // Hermes keeps requesting providers.unsloth.model even after that GGUF is
+            // deleted, so the picker and this chip would otherwise advertise a model that
+            // cannot be served. Say it instead of quietly substituting.
+            if (state.default_stale) {
+              rows.push(
+                `Configured default is gone: ${shortModel(state.configured_model)} — not served any more`
+              )
+            }
             if (d.last_start_error) {
               rows.push(`Last start failed: ${d.last_start_error}`)
             }
@@ -302,12 +310,17 @@ function UnslothChip({ ctx }) {
                 className: NOTE,
                 children: 'Nothing is resident, so Unsloth turns 404 and fall back to another provider. Load a model to use this backend.'
               })
-              : needsLoad
+              : needsLoad && state.default_stale
                 ? jsx('div', {
                   className: NOTE,
-                  children: `Resident model is not the one Hermes requests${wantModel ? ` (${shortModel(wantModel)})` : ''}. Loading swaps it.`
+                  children: `Hermes' configured default no longer exists. Loading ${shortModel(wantModel)} — repoint the default in Hermes to stop it asking.`
                 })
-                : null,
+                : needsLoad
+                  ? jsx('div', {
+                    className: NOTE,
+                    children: `Resident model is not the one Hermes requests${wantModel ? ` (${shortModel(wantModel)})` : ''}. Loading swaps it.`
+                  })
+                  : null,
           jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Free VRAM now' }),
           jsx(DropdownMenuItem, {

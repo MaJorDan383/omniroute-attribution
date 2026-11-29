@@ -120,7 +120,7 @@ It returns `reason: "timeout"`, which is exactly what core's transport verdict a
 
 ```bash
 cd "$HERMES_HOME/plugins/unsloth-lifecycle"
-python tests_regress.py          # 105 checks, exit 1 on any failure
+python tests_regress.py          # 111 checks, exit 1 on any failure
 ```
 
 `tests_regress.py` covers the parsers, URL/endpoint resolution, provider matching, the
@@ -168,6 +168,15 @@ still *succeeds*, just not locally. That is silent and expensive, so:
 - the chip has an explicit **Load model** action (`POST /load` → Studio's
   `/api/inference/load` with `model_path`, defaulting to `providers.unsloth.model` or the
   first declared id). It is manual on purpose: grabbing VRAM on a guess is your call.
+- a **deleted** model cannot be advertised. The catalog sync used to spare the provider's
+  selected default from pruning, which cannot tell "deliberately pinned" from "GGUF deleted":
+  a removed model stayed in `models:` forever, the picker offered an id that 404s, and the
+  chip faithfully reported it as what Hermes asks for. The live catalog is now the only
+  evidence of what is servable, so a pin absent from it is pruned with a warning naming the
+  fix (`hermes config set providers.unsloth.model <id>`).
+- `/status` reports `configured_model` and `default_stale` alongside `default_model`, so the
+  chip names a model that actually exists and says plainly when the configured default is
+  gone instead of substituting silently.
 - it stays enabled whenever the model **Hermes will request** is not the one resident —
   `/status` reports `default_model` for exactly that comparison. Studio keeps whatever was
   last picked, so "something is resident" is frequently the wrong model, and a load button

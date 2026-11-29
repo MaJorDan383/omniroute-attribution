@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 15
+MODULE_VERSION = 16
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -881,24 +881,26 @@ def _sync_models(base_url: str, key: str, provider: str,
         # the id SET is the plugin's business, never the values under each id.
         metadata = existing_models if isinstance(existing_models, dict) else {}
 
-        # A declared id the server no longer lists is a model that was deleted (its GGUF is
-        # gone), and leaving it makes the picker offer an id that 404s. Keep only a declared
-        # id that is the provider's SELECTED default, so a deliberately pinned-but-currently-
-        # unloadable model is never yanked out from under the user's saved choice.
+        # A declared id the server no longer lists is a model whose GGUF is gone, and
+        # leaving it makes the picker offer an id that 404s. This used to spare the
+        # provider's SELECTED default so a "pinned" model was never yanked -- but that
+        # cannot tell "pinned" from "deleted", so a removed model survived forever and the
+        # picker (and the chip) kept advertising it. The live catalog is the only evidence
+        # of what is servable, and this runs only when that catalog is non-empty.
         selected = str(prov.get("model") or "").strip()
-        stale = [mid for mid in declared if mid not in ordered and mid != selected]
+        stale = [mid for mid in declared if mid not in ordered]
         for mid in stale:
-            logger.info("unsloth-lifecycle: dropping %r — no longer served by Unsloth", mid)
+            if mid == selected:
+                logger.warning(
+                    "unsloth-lifecycle: the provider default %r is no longer served by "
+                    "Unsloth (deleted?); removing it from models:. Set a new default with "
+                    "`hermes config set providers.unsloth.model <id>`", mid)
+            else:
+                logger.info("unsloth-lifecycle: dropping %r — no longer served by Unsloth", mid)
 
         # Order: keep the existing order for survivors, then append new arrivals.
         survivors = [mid for mid in declared if mid in set(ordered)]
         ordered = survivors + [mid for mid in ordered if mid not in set(declared)]
-        # Re-add the selected default: it is deliberately excluded from ``stale`` above but
-        # the rebuild drops anything absent from the live catalog, so without this the
-        # protection would be cosmetic and the user's saved choice would still vanish.
-        if selected and selected not in ordered:
-            ordered.append(selected)
-
         # A no-op sync must not touch config.yaml. Comparing sets is enough: ``ordered``
         # already excludes the stale ids, so a drop shows up as an inequality here — an
         # extra ``and not stale`` term would be dead logic.
