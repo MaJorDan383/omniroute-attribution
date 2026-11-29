@@ -120,7 +120,7 @@ It returns `reason: "timeout"`, which is exactly what core's transport verdict a
 
 ```bash
 cd "$HERMES_HOME/plugins/unsloth-lifecycle"
-python tests_regress.py          # 111 checks, exit 1 on any failure
+python tests_regress.py          # 114 checks, exit 1 on any failure
 ```
 
 `tests_regress.py` covers the parsers, URL/endpoint resolution, provider matching, the
@@ -157,6 +157,12 @@ start failure (the same text the classification hook explains a turn with), cata
 how long ago it synced, and when the model was last unloaded. It also polls at 5 s only
 while a model is resident and backs off to 20 s otherwise — two HTTP round-trips plus a
 process probe every 5 s just to learn that nothing changed is pure waste.
+
+`/status` deliberately probes only `/api/health` and `/api/inference/status` (plus a cached
+process-table lookup). It does **not** call `/v1/models`: that endpoint measured 2,502 ms and
+timed out at the 2.5 s probe budget, which made a poll take 2,347 ms and made staleness
+detection unreliable. Staleness now comes from `providers.unsloth.models`, which the agent's
+sync prunes against the live catalog, so `/status` is ~78 ms with two HTTP calls.
 
 ## A started backend is not a serving one
 

@@ -511,36 +511,56 @@ finally:
     ul._live_model_ids = _orig_live
 
 print("\n== the chip never names an unservable model ==")
+# Resolution reads providers.unsloth.models -- the map the catalog sync prunes against the
+# live served catalog -- NOT /v1/models. That endpoint measured 2.5 s+ and timed out at the
+# probe budget, which made every chip poll slow and made staleness detection unreliable.
 _oj3 = api._json
-_op3 = api._unsloth_provider
 try:
-    def _cat(ids):
-        def _j(url, key, timeout=2.5):
-            if url.endswith("/v1/models"):
-                return {"data": [{"id": i} for i in ids]}
-            return None
-        api._json = _j
-
-    _cat(["live/a-GGUF", "live/b-GGUF"])
-    api._unsloth_provider = lambda: {"model": "gone/x-GGUF", "models": {"gone/x-GGUF": {}}}
-    configured, chosen, stale = api._resolve_target("http://x", "")
+    # A configured default the SYNCED map no longer contains is stale. That map is pruned
+    # against the live catalog, so a deleted model is absent from it while ``model:`` still
+    # names it -- exactly the live case reported (LFM2.5-24B deleted, still pinned).
+    prov = {"model": "gone/x-GGUF", "models": {"live/a-GGUF": {}}}
+    configured, chosen, stale = api._resolve_target(prov, [])
     check("a stale configured default is flagged", stale is True, str((configured, chosen, stale)))
     check("a servable model is chosen instead", chosen == "live/a-GGUF", chosen)
 
-    api._unsloth_provider = lambda: {"model": "live/b-GGUF"}
-    configured, chosen, stale = api._resolve_target("http://x", "")
-    check("a served configured default is honoured", chosen == "live/b-GGUF" and stale is False)
+    # A stale pin must not force a VRAM swap: prefer whatever is already resident,
+    # provided it is one of the servable ids.
+    prov_two = {"model": "gone/x-GGUF", "models": {"live/a-GGUF": {}, "live/b-GGUF": {}}}
+    configured, chosen, stale = api._resolve_target(prov_two, ["live/b-GGUF"])
+    check("a resident servable model is preferred over a swap",
+          chosen == "live/b-GGUF", chosen)
 
-    _cat([])   # server down: nothing to verify against
-    api._unsloth_provider = lambda: {"model": "gone/x-GGUF"}
-    configured, chosen, stale = api._resolve_target("http://x", "")
-    check("with no live catalog, config is honoured as-is",
+    # A configured default that IS served is honoured untouched.
+    configured, chosen, stale = api._resolve_target({"model": "live/a-GGUF",
+                                                     "models": {"live/a-GGUF": {}, "live/b-GGUF": {}}}, [])
+    check("a served configured default is honoured", chosen == "live/a-GGUF" and stale is False)
+
+    # Nothing synced yet -> no evidence, so never claim stale.
+    configured, chosen, stale = api._resolve_target({"model": "gone/x-GGUF"}, [])
+    check("with no synced catalog, config is honoured as-is",
           chosen == "gone/x-GGUF" and stale is False, str((chosen, stale)))
+
+    # The chip must not pay for a live catalog probe on every poll.
+    calls = []
+    def _counting(url, key, timeout=2.5):
+        calls.append(url)
+        if url.endswith("/api/health"):
+            return {"status": "healthy"}
+        if url.endswith("/api/inference/status"):
+            return {"loaded": [], "active_model": None}
+        return {"data": []}
+    api._json = _counting
+    api._desktop_app_pid = lambda *a, **k: 0
+    api.status()
+    check("status makes no /v1/models call",
+          not any(u.endswith("/v1/models") for u in calls), str(calls))
+    check("status makes exactly 2 HTTP calls", len(calls) == 2, str(calls))
 finally:
     api._json = _oj3
-    api._unsloth_provider = _op3
 
 print()
+if fails:print()
 if fails:
     print("FAILURES:", fails)
     sys.exit(1)

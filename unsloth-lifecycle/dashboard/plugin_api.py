@@ -284,7 +284,7 @@ def status() -> dict:
     loaded = _loaded_models(root, key) if up else []
     app_pid = _desktop_app_pid()
 
-    configured_model, default_model, default_stale = _resolve_target(root, key)
+    configured_model, default_model, default_stale = _resolve_target(_unsloth_provider(), loaded)
     runtime = _read_json_file(_PLUGIN_DIR / _RUNTIME_NAME)
     diagnostics = {
         "last_start_error": str(runtime.get("last_start_error") or ""),
@@ -385,44 +385,31 @@ def _unsloth_provider() -> dict:
         return {}
 
 
-def _live_catalog(root: str, key: str) -> list:
-    """Model ids the server actually serves right now (empty when it is down)."""
-    data = _json(f"{root}/v1/models", key)
-    out = []
-    for entry in (data or {}).get("data") or []:
-        if isinstance(entry, dict):
-            mid = entry.get("id")
-            if isinstance(mid, str) and mid.strip():
-                out.append(mid)
-    return out
-
-
-def _resolve_target(root: str, key: str) -> tuple:
+def _resolve_target(prov: dict, resident: list) -> tuple:
     """Resolve ``(configured, chosen, stale)`` -- what to load, and whether config is lying.
 
     Hermes always requests ``providers.unsloth.model``, but that pin can outlive the model:
-    delete the GGUF and the config still names it, so the picker and this chip keep
-    advertising something unloadable. The live catalog is the only proof of what can be
-    served, so a configured id that is not in it is reported as stale and replaced by a
-    model that does exist.
+    delete the GGUF and the config still names it. ``providers.unsloth.models`` is pruned by
+    the agent's catalog sync against the live served catalog, so it is already the vetted set
+    -- and unlike a live ``/v1/models`` probe it costs nothing. That endpoint measured 2.5 s+
+    here, so polling it from the chip made every status read slow AND made staleness detection
+    unreliable (the probe timed out and everything looked fine).
     """
-    prov = _unsloth_provider()
     configured = str(prov.get("model") or "").strip()
-    live = _live_catalog(root, key)
-    if not live:
-        # Server down: nothing to verify against, so honour config as-is.
-        declared = _declared_model_ids(prov)
-        return configured, (configured or (declared[0] if declared else "")), False
-    if configured and configured in live:
+    known = _declared_model_ids(prov)
+    if not known:
+        # Nothing synced yet: no evidence either way, so do not cry stale.
         return configured, configured, False
-    declared = [m for m in _declared_model_ids(prov) if m in live]
-    chosen = declared[0] if declared else live[0]
+    if configured and configured in known:
+        return configured, configured, False
+    # Prefer whatever is already resident, so a stale pin does not force a VRAM swap.
+    chosen = resident[0] if resident and resident[0] in known else known[0]
     return configured, chosen, bool(configured)
 
 
 def _default_model(root: str, key: str) -> str:
-    """The model a load would actually target (never an id the server cannot serve)."""
-    return _resolve_target(root, key)[1]
+    """The model a load would actually target (never an id the config cannot serve)."""
+    return _resolve_target(_unsloth_provider(), _loaded_models(root, key))[1]
 
 
 def _declared_model_ids(prov: dict) -> list:
