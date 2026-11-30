@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 22
+MODULE_VERSION = 23
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -405,6 +405,50 @@ def _studio_home() -> Path | None:
             break
     _STUDIO_HOME_CACHE = (now, found)
     return found
+
+
+_LAUNCHER = None
+_CATALOG = None
+
+
+def _load_launcher():
+    """Import the shared headless launcher by path.
+
+    ``__init__`` is loaded under more than one name (``hermes_plugins.unsloth_lifecycle`` in
+    the gateway, and by file path in the test harness), so a relative import is not
+    dependable. The module is stdlib-only by design, which is what lets the dashboard half
+    import the same code from a different process.
+    """
+    global _LAUNCHER
+    if _LAUNCHER is None:
+        import importlib.util
+
+        path = Path(__file__).resolve().parent / "unsloth_launch.py"
+        spec = importlib.util.spec_from_file_location("unsloth_lifecycle_launch", path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        _LAUNCHER = mod
+    return _LAUNCHER
+
+
+def _catalog():
+    """The shared chat/non-chat filter (``unsloth_catalog.py``), imported by path.
+
+    The dashboard half imports the same file, so the provider list Hermes offers and the
+    chip's Load menu cannot disagree about what is a chat model.
+    """
+    global _CATALOG
+    if _CATALOG is None:
+        import importlib.util
+
+        path = Path(__file__).resolve().parent / "unsloth_catalog.py"
+        spec = importlib.util.spec_from_file_location("unsloth_lifecycle_catalog", path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        _CATALOG = mod
+    return _CATALOG
 
 
 def _launcher_argv(home: Path, port: int) -> list[str] | None:
@@ -828,9 +872,22 @@ def _sync_models(base_url: str, key: str, provider: str,
         # Order: keep the existing order for survivors, then append new arrivals.
         survivors = [mid for mid in declared if mid in set(ordered)]
         ordered = survivors + [mid for mid in ordered if mid not in set(declared)]
+        # Hermes's picker must not offer a model that cannot answer a chat completion. Same
+        # shared filter as the chip's Load menu: Studio mislabels these (embeddinggemma and
+        # SenseVoice both report task=text-generation) and omits the audio ones entirely.
+        # This runs BEFORE the no-op check below, or a config that only needs non-chat ids
+        # removed would compare equal and never be rewritten.
+        catalog = _catalog()
+        kept = [mid for mid in ordered if catalog.is_chat_model(metadata.get(mid), mid)]
+        hidden = [mid for mid in ordered if mid not in set(kept)]
+        if hidden:
+            logger.info("unsloth-lifecycle: hiding %d non-chat model(s) from providers.%s: %s",
+                        len(hidden), provider, ", ".join(hidden[:6]))
+        ordered = kept
+
         # A no-op sync must not touch config.yaml. Comparing sets is enough: ``ordered``
-        # already excludes the stale ids, so a drop shows up as an inequality here — an
-        # extra ``and not stale`` term would be dead logic.
+        # already excludes the stale and non-chat ids, so a drop shows up as an inequality
+        # here — an extra ``and not stale`` term would be dead logic.
         if set(before) == set(ordered) and prov.get("models_discovered") is True:
             return 0  # already in sync: never churn config.yaml
 

@@ -42,6 +42,12 @@ _PLUGIN_ID = "unsloth-lifecycle"
 _DEFAULT_BASE_URL = "http://127.0.0.1:8888"
 _DEFAULT_KEY_ENV = "HERMES_CUSTOM_UNSLOTH_API_KEY"
 _PROBE_TIMEOUT = 2.5
+# A Studio that is booting accepts the TCP connection but does not answer yet, so an HTTP
+# probe costs the whole timeout on EVERY poll (measured 2.5-3.6 s) while the chip is polling at
+# 1 s during a start -- that is what made a cold start look frozen. Probe the socket first, and
+# keep the health probe short.
+_HEALTH_TIMEOUT = 0.6
+_STATE_TIMEOUT = 1.5
 # Studio documents a 160s teardown for a 600 GB GGUF; a shorter cap would report a
 # failure while the unload was still progressing.
 _UNLOAD_TIMEOUT = 200.0
@@ -74,8 +80,19 @@ def _write_json_atomic(path: Path, data: dict) -> None:
 # ── config / endpoint resolution ────────────────────────────────────────────
 
 
+_SETTINGS_CACHE: dict | None = None
+_SETTINGS_AT = 0.0
+
+
 def _settings() -> dict:
-    """Effective plugin settings; falls back to safe defaults on any read failure."""
+    """Effective plugin settings; falls back to safe defaults on any read failure.
+
+    Memoized for ``_CONFIG_TTL_S``: this reads ``config.yaml`` (plus the override file) and a
+    cold read measured ~0.9 s, which a 1 s poll cannot afford.
+    """
+    global _SETTINGS_CACHE, _SETTINGS_AT
+    if _SETTINGS_CACHE is not None and (time.monotonic() - _SETTINGS_AT) < _CONFIG_TTL_S:
+        return dict(_SETTINGS_CACHE)
     out = {"provider": "unsloth", "base_url": _DEFAULT_BASE_URL,
            "key_env": _DEFAULT_KEY_ENV, "unload_on_switch": True,
            "autostart": True, "ctx_size": 0, "studio_home": ""}
@@ -110,6 +127,7 @@ def _settings() -> dict:
             out["key_env"] = str(prov.get("key_env") or out["key_env"])
     except Exception:  # health: allow BLE001
         pass
+    _SETTINGS_CACHE, _SETTINGS_AT = dict(out), time.monotonic()
     return out
 
 
@@ -269,7 +287,7 @@ def _desktop_app_pid(fresh: bool = False) -> int:
     return found
 
 
-def _inference_state(root: str, key: str) -> tuple:
+def _inference_state(root: str, key: str, timeout: float = _STATE_TIMEOUT) -> tuple:
     """``(loaded, loading)`` from Studio: what is resident, and what it is pulling in.
 
     ``loading`` is authoritative progress that only Studio knows. Ignoring it is how a load
@@ -277,7 +295,7 @@ def _inference_state(root: str, key: str) -> tuple:
     endpoint answered 200 in ~2 s, ``loaded`` was still empty, and Studio had
     ``"loading": ["AtomicChat/Inkling-2-Mini-Uncensored-GGUF"]`` the whole time.
     """
-    data = _json(f"{root}/api/inference/status", key)
+    data = _json(f"{root}/api/inference/status", key, timeout)
     data = data if isinstance(data, dict) else {}
     loaded = [m for m in (data.get("loaded") or []) if isinstance(m, str) and m.strip()]
     if not loaded:
@@ -342,22 +360,6 @@ def _studio_home():
 _INVENTORY_TTL_S = 300.0
 _INVENTORY_CACHE: list = []
 _INVENTORY_AT = 0.0
-_NON_CHAT_TASK_HINTS = (
-    "embed", "feature-extraction", "rerank", "classification",
-    "text-to-video", "image-to-video", "video",
-    "text-to-speech", "text-to-audio", "text-to-music",
-    "speech", "audio", "music", "voice",
-)
-_NON_CHAT_NAME_MARKERS = (
-    "embed", "tts", "stt", "whisper", "sensevoice", "chatterbox", "ace-step",
-    "audio.cpp", "vocoder", "clip-", "vae", "musicgen", "diffusion", "rerank",
-    # speech/audio tooling that reports task=None or even "text-generation" in Studio's
-    # inventory, so metadata cannot be trusted to catch it:
-    "parakeet", "voxlingua", "lang-id", "ecapa", "silero", "diariz", "wav2vec",
-    "hubert", "transcrib", "nanocodec", "-asr", "asr-", "speaker",
-)
-
-
 def _inventory(root: str, key: str) -> list:
     """Studio's local model inventory (cached), or the last good copy on failure."""
     global _INVENTORY_CACHE, _INVENTORY_AT
@@ -367,34 +369,36 @@ def _inventory(root: str, key: str) -> list:
     data = _json(f"{root}/api/models/local", key, 2.0)
     if isinstance(data, dict):
         # Any successful answer settles the cache, including one with no "models" list: that
-        # means "no models", not "unknown". Stamping only when a list came back meant a
-        # response in another shape refetched on EVERY poll -- the exact cost being avoided.
+        # means "no models", not "unknown".
         entries = data.get("models")
         _INVENTORY_CACHE = entries if isinstance(entries, list) else []
         _INVENTORY_AT = now
     return _INVENTORY_CACHE
 
 
-def _is_chat_model(entry: Any, model_id: str = "") -> bool:
-    """Can this catalogue entry serve chat completions?
+def _catalog_module():
+    """The shared chat/non-chat filter (``../../unsloth_catalog.py``).
 
-    Both signals are needed. Studio's own metadata is the better one but it is not
-    trustworthy alone -- it labels ``unsloth/embeddinggemma-2-GGUF`` as ``text-generation``,
-    and the bundled audio models (ACE-Step, Chatterbox, SenseVoice, Qwen3-TTS) are not in
-    its inventory at all, so metadata has nothing to say. Name markers catch those. An entry
-    with neither signal counts as chat: hiding a usable model is worse than showing one that
-    fails to load.
+    One implementation for both halves: the provider list Hermes offers and the chip's Load
+    menu must not disagree about which models can serve chat.
     """
-    if isinstance(entry, dict):
-        if entry.get("partial"):
-            return False                      # half-downloaded; loading it fails
-        if entry.get("audio_type"):
-            return False
-        task = str(entry.get("task") or "").strip().lower()
-        if task and any(hint in task for hint in _NON_CHAT_TASK_HINTS):
-            return False
-    low = (model_id or "").lower()
-    return not any(marker in low for marker in _NON_CHAT_NAME_MARKERS)
+    name = "unsloth_lifecycle_catalog"
+    mod = sys.modules.get(name)
+    if mod is not None and hasattr(mod, "is_chat_model"):
+        return mod
+    path = _PLUGIN_DIR / "unsloth_catalog.py"
+    if not path.is_file():
+        raise FileNotFoundError(f"unsloth_catalog.py missing from {_PLUGIN_DIR}")
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _is_chat_model(entry: Any = None, model_id: str = "") -> bool:
+    """Can this catalogue entry serve chat completions? See ``unsloth_catalog``."""
+    return _catalog_module().is_chat_model(entry, model_id)
 
 
 _CACHE_DIRNAME = "unsloth-lifecycle"
@@ -476,8 +480,8 @@ def _catalogue(root: str, key: str, resident=(), studio_up: bool = True) -> list
     return out
 
 
-def _health_ok(root: str, key: str) -> bool:
-    data = _json(f"{root}/api/health", key)
+def _health_ok(root: str, key: str, timeout: float = _HEALTH_TIMEOUT) -> bool:
+    data = _json(f"{root}/api/health", key, timeout)
     return isinstance(data, dict) and data.get("status") == "healthy"
 
 
@@ -531,8 +535,12 @@ def status() -> dict:
     root = _api_root(base_url)
     key = _api_key(str(settings["key_env"]))
 
-    health = _json(f"{root}/api/health", key)
-    up = isinstance(health, dict) and health.get("status") == "healthy"
+    # Socket first: a closed port answers in microseconds, which is the common case while
+    # Studio is closed. Only then spend a bounded HTTP probe.
+    parsed = urllib.parse.urlparse(root)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8888
+    up = _launcher().port_open(host, port, 0.15) and _health_ok(root, key)
     loaded, studio_loading = _inference_state(root, key) if up else ([], [])
     app_pid = _desktop_app_pid()
 
@@ -667,12 +675,25 @@ def _hermes_home() -> Path:
     return _PLUGIN_DIR.parent.parent
 
 
+_PROVIDER_CACHE: dict | None = None
+_PROVIDER_AT = 0.0
+_CONFIG_TTL_S = 5.0
+
+
 def _unsloth_provider() -> dict:
+    # A config read costs ~0.9 s on this host (load_config_readonly parses the whole file).
+    # /status polled every second cannot pay that, so the answer is memoized briefly.
+    global _PROVIDER_CACHE, _PROVIDER_AT
+    now = time.monotonic()
+    if _PROVIDER_CACHE is not None and (now - _PROVIDER_AT) < _CONFIG_TTL_S:
+        return dict(_PROVIDER_CACHE)
+
     try:
         from hermes_cli.config import load_config_readonly
 
         prov = ((load_config_readonly() or {}).get("providers") or {}).get("unsloth")
         if isinstance(prov, dict) and prov:
+            _PROVIDER_CACHE, _PROVIDER_AT = dict(prov), now
             return prov
     except Exception:  # health: allow BLE001
         pass
@@ -684,7 +705,10 @@ def _unsloth_provider() -> dict:
 
         cfg = yaml.safe_load((_hermes_home() / "config.yaml").read_text(encoding="utf-8")) or {}
         prov = ((cfg.get("providers") or {}).get("unsloth")) or {}
-        return prov if isinstance(prov, dict) else {}
+        if isinstance(prov, dict):
+            _PROVIDER_CACHE, _PROVIDER_AT = dict(prov), now
+            return prov
+        return {}
     except Exception:  # health: allow BLE001
         return {}
 
@@ -924,6 +948,9 @@ def settings_write(payload: dict) -> Any:
             written[key] = _as_bool(payload[key], current.get(key, True))
             current[key] = written[key]
         _write_json_atomic(path, current)
+        # A write must be visible to the very next /status, so drop the memo.
+        global _SETTINGS_CACHE, _SETTINGS_AT
+        _SETTINGS_CACHE, _SETTINGS_AT = None, 0.0
     except PermissionError as exc:
         return JSONResponse(status_code=403, content={"ok": False, "error": str(exc)})
     except Exception as exc:  # health: allow BLE001

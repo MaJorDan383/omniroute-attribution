@@ -673,6 +673,20 @@ try:
     kept = list(fake_cfg["providers"]["unsloth"]["models"])
     check("a deleted pinned default is pruned", "gone/model-GGUF" not in kept, str(kept))
     check("the served model survives the rewrite", "live/ok-GGUF" in kept, str(kept))
+
+    # The provider list Hermes offers must be chat-only too, not just the chip's menu.
+    fake2 = {"providers": {"unsloth": {
+        "model": "chat/ok-GGUF",
+        "models": {"chat/ok-GGUF": {}, "x/SenseVoiceSmall-gguf": {}, "x/parakeet-en-GGUF": {}},
+    }}}
+    _cm.load_config = lambda: fake2
+    ul._live_model_ids = lambda *a, **k: ["chat/ok-GGUF", "x/SenseVoiceSmall-gguf",
+                                          "x/parakeet-en-GGUF"]
+    ul._sync_models("http://127.0.0.1:8888/v1", "", "unsloth")
+    kept2 = list(fake2["providers"]["unsloth"]["models"])
+    check("non-chat ids are dropped from the provider list",
+          "x/SenseVoiceSmall-gguf" not in kept2 and "x/parakeet-en-GGUF" not in kept2, str(kept2))
+    check("chat ids survive the provider filter", "chat/ok-GGUF" in kept2, str(kept2))
 finally:
     _cm.load_config, _cm.save_config = _saved_load, _saved_save
     ul._live_model_ids = _orig_live
@@ -736,6 +750,41 @@ try:
     check("a warm status makes exactly 2 HTTP calls", len(second) == 2, str(second))
 finally:
     api._json = _oj3
+
+print("\n== /status is cheap enough to poll every second ==")
+# A config read measured ~0.9 s here, and /status read config twice per poll, so the chip's
+# 1 s polling queue never drained -- that is what a cold start looked like: frozen.
+api._SETTINGS_CACHE, api._SETTINGS_AT = None, 0.0
+api._PROVIDER_CACHE, api._PROVIDER_AT = None, 0.0
+api._settings()
+api._unsloth_provider()
+check("settings are memoized after a read", api._SETTINGS_CACHE is not None)
+check("the provider block is memoized after a read", api._PROVIDER_CACHE is not None)
+
+print("\n== the agent half can actually reach the shared launcher ==")
+# A block edit deleted _load_launcher() from __init__.py while leaving three call sites, so
+# every agent-side cold start raised NameError. No test touched those functions, so it shipped.
+try:
+    _hpk = ul._hidden_popen_kwargs()
+    _ok = isinstance(_hpk, dict) and "creationflags" in _hpk
+except Exception as exc:  # health: allow BLE001
+    _ok, _hpk = False, f"{type(exc).__name__}: {exc}"
+check("_hidden_popen_kwargs is reachable and returns flags", _ok, str(_hpk))
+
+try:
+    _argv = ul._launcher_argv(Path.home() / ".unsloth" / "studio", 8888)
+    _ok2 = _argv is None or ("--api-only" in _argv and "-p" in _argv)
+except Exception as exc:  # health: allow BLE001
+    _ok2, _argv = False, f"{type(exc).__name__}: {exc}"
+check("_launcher_argv builds the api-only invocation", _ok2, str(_argv)[:120])
+
+try:
+    _cat = ul._catalog()
+    _ok3 = _cat.is_chat_model(None, "a/Inkling-2-Mini-GGUF") and not _cat.is_chat_model(
+        None, "a/parakeet-unified-en-0.6b-gguf")
+except Exception as exc:  # health: allow BLE001
+    _ok3, _cat = False, f"{type(exc).__name__}: {exc}"
+check("the agent half shares the chat filter", _ok3, str(_cat)[:80])
 
 print("\n== the shared launcher resolves from this half ==")
 # This bug shipped because every spawn test stubbed _launcher(): the stub hid a wrong path
