@@ -468,10 +468,9 @@ def _catalogue(root: str, key: str, resident=(), studio_up: bool = True) -> list
             "id": mid,
             "label": str(entry.get("display_name") or mid),
             "resident": mid in resident,
-            # Studio reports ``path`` and a size only for weights it can point at. A model
-            # with neither is a catalog entry whose blobs are absent: "loading" it downloads
-            # multi-GB weights first, which is exactly what looked like a frozen load.
-            "local": bool(entry.get("path")) and not entry.get("partial"),
+            # No per-row "on disk" hint: it cannot be computed honestly without a download
+            # status call per model per poll, and a wrong hint is worse than none. The route
+            # decides for real -- load if local, download then load if not.
         })
     if out:
         # Remember the last non-empty list: the menu keeps offering what it last saw even if
@@ -502,7 +501,8 @@ def _wait_health(root: str, key: str, deadline_s: float = 180.0) -> bool:
 
 
 # One load at a time, tracked so the chip can show progress and never double-spawns.
-_BUSY: dict = {"loading": False, "phase": "", "target": "", "since": 0.0, "error": ""}
+_BUSY: dict = {"loading": False, "phase": "", "target": "", "since": 0.0, "error": "",
+               "download": {}}
 _BUSY_LOCK = threading.Lock()
 
 
@@ -761,6 +761,139 @@ def _declared_model_ids(prov: dict) -> list:
     return []
 
 
+_DOWNLOAD_DEADLINE_S = 3 * 3600
+_VARIANTS_TTL_S = 600.0
+_VARIANTS_CACHE: dict = {}
+
+
+def _variants(root: str, key: str, repo_id: str) -> list:
+    """Studio's GGUF quant list for a repo (cached; it changes only on a new upload)."""
+    now = time.monotonic()
+    hit = _VARIANTS_CACHE.get(repo_id)
+    if hit and (now - hit[0]) < _VARIANTS_TTL_S:
+        return hit[1]
+    url = f"{root}/api/hub/gguf-variants?repo_id=" + urllib.parse.quote(repo_id, safe="")
+    data = _json(url, key, 30.0)
+    out = []
+    if isinstance(data, dict):
+        for v in data.get("variants") or []:
+            if isinstance(v, dict) and v.get("quant"):
+                out.append(v)
+    _VARIANTS_CACHE[repo_id] = (now, out)
+    return out
+
+
+def _is_loadable_variant(v: dict) -> bool:
+    """Is this variant a full model we can actually serve chat with?
+
+    Observed in this repo's variant list: an ``Inkling-2-Mini-Uncensored-LoRA.gguf`` at 0.68 GB
+    is the smallest entry, so "smallest" alone picks an adapter that cannot answer a request.
+    Experimental research quants are skipped too -- smallest is a size heuristic, and it should
+    not silently choose the least-tested weights.
+    """
+    text = f"{v.get('quant') or ''} {v.get('filename') or ''}".strip().lower()
+    if not text:
+        return False
+    for marker in ("lora", "mmproj", "projector", "engram", "imatrix", "experimental/"):
+        if marker in text:
+            return False
+    return True
+
+
+def _pick_variant(root: str, key: str, repo_id: str) -> tuple:
+    """``(quant, bytes, already_complete)``: a finished variant if there is one, else smallest.
+
+    "Finished" comes from the per-variant download job state. Every other signal Studio offers
+    is wrong on this host: the inventory ``path`` is empty for a model that is downloaded,
+    loaded and serving, the variant ``downloaded`` flag reads False for that same model, and
+    ``/api/hub/cached-gguf`` returns 0 entries. The job state is the one that matched reality.
+
+    Smallest otherwise: these repos include a 27.8 GB Q8_0, and picking the biggest by default
+    is how a "load" becomes an overnight download.
+    """
+    q = urllib.parse.quote(repo_id, safe="")
+    best = None
+    for v in _variants(root, key, repo_id):
+        quant = str(v.get("quant") or "")
+        if not quant or not _is_loadable_variant(v):
+            continue
+        size = int(v.get("download_size_bytes") or v.get("size_bytes") or 0)
+        vq = urllib.parse.quote(quant, safe="")
+        state = _json(f"{root}/api/hub/download-status?repo_id={q}&gguf_variant={vq}",
+                      key, 5.0) or {}
+        if str(state.get("state") or "") == "complete":
+            return quant, size, True
+        if best is None or (size and (not best[1] or size < best[1])):
+            best = (quant, size)
+    return (best[0], best[1], False) if best else ("", 0, False)
+
+
+def _disk_free(path) -> int:
+    try:
+        import shutil
+
+        return shutil.disk_usage(str(path)).free
+    except Exception:  # health: allow BLE001
+        return 0
+
+
+def _is_local(root: str, key: str, model: str) -> bool:
+    """Are this model's weights on disk?
+
+    Not the inventory ``path``: a fully downloaded model still reports ``path: ''`` there -- it
+    was downloaded, loaded and served while that field was empty. The per-variant
+    ``downloaded`` flag is the reliable signal, and it is cached with the variant list.
+    """
+    # See _pick_variant: the job state is the only signal that matches reality here.
+    if _pick_variant(root, key, model)[2]:
+        return True
+    for entry in _inventory(root, key):
+        if isinstance(entry, dict) and entry.get("id") == model:
+            return bool(entry.get("path")) and not entry.get("partial")
+    return False
+
+
+def _start_download(root: str, key: str, repo_id: str, quant: str) -> tuple:
+    body = json.dumps({"repo_id": repo_id, "gguf_variant": quant}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{root}/api/hub/download", data=body, method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json"})
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            # Studio answers 202 Accepted: the job runs, it is not done. Any 2xx means it was
+            # accepted -- requiring exactly 200 turned a started download into a failure with
+            # an empty error message.
+            return 200 <= resp.status < 300, ""
+    except urllib.error.HTTPError as exc:
+        return False, f"download refused ({exc.code})"
+    except Exception as exc:  # health: allow BLE001
+        return False, f"{type(exc).__name__}: {exc}"[:150]
+
+
+def _download_state(root: str, key: str, repo_id: str, quant: str) -> dict:
+    """Normalised progress: Studio needs BOTH endpoints to say bytes and liveness."""
+    q = urllib.parse.quote(repo_id, safe="")
+    v = urllib.parse.quote(quant, safe="")
+    prog = _json(f"{root}/api/hub/gguf-download-progress?repo_id={q}&gguf_variant={v}",
+                 key, 20.0) or {}
+    st = _json(f"{root}/api/hub/download-status?repo_id={q}&gguf_variant={v}", key, 20.0) or {}
+    total = int(prog.get("expected_bytes") or 0)
+    done = int(prog.get("completed_bytes") or prog.get("downloaded_bytes") or 0)
+    state = str(st.get("state") or "")
+    return {
+        "bytes": done,
+        "total": total,
+        "percent": round(done * 100.0 / total, 1) if total else 0.0,
+        # ``complete_on_disk`` stayed false on this host even after the bytes were all present
+        # and the model loaded and served, so the job state is the signal that counts.
+        "complete": bool(prog.get("complete_on_disk")) or state == "complete",
+        "state": state,
+        "error": st.get("error"),
+    }
+
+
 def _wait_resident(root: str, key: str, model: str, deadline_s: float = _LOAD_TIMEOUT) -> bool:
     """Wait until *model* is actually in Studio's ``loaded`` list.
 
@@ -781,7 +914,26 @@ def _wait_resident(root: str, key: str, model: str, deadline_s: float = _LOAD_TI
     return False
 
 
-def _load_worker(root: str, key: str, model: str, allow_start: bool, ctx_size: int) -> None:
+def _wait_resident_download(root: str, key: str, model: str,
+                            deadline_s: float = 120.0) -> bool:
+    """Wait for Studio to notice freshly downloaded weights.
+
+    Its model inventory is cached, so a completed download is briefly invisible and loading
+    straight away fails. Invalidate the same cache the chip reads and poll.
+    """
+    global _INVENTORY_AT
+    end = time.monotonic() + deadline_s
+    while time.monotonic() < end:
+        _INVENTORY_AT = 0.0
+        _INVENTORY_CACHE.clear()
+        if _is_local(root, key, model):
+            return True
+        time.sleep(3.0)
+    return False
+
+
+def _load_worker(root: str, key: str, model: str, allow_start: bool, ctx_size: int,
+                 allow_download: bool = False) -> None:
     """Start the backend if needed, then load *model*. Runs off the request thread.
 
     Both halves of this are slow -- booting Studio takes tens of seconds and pulling a large
@@ -817,6 +969,54 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool, ctx_size: i
                 _set_busy(loading=False, phase="error",
                           error="the backend did not come up in time")
                 return
+
+        # Weights absent is a first-class phase, not a "load" that appears to hang for half an
+        # hour. Studio reports per-repo progress, so the chip can show real numbers.
+        if allow_download and not _is_local(root, key, model):
+            _set_busy(phase="choosing")
+            quant, size, have = _pick_variant(root, key, model)
+            if not quant:
+                _set_busy(loading=False, phase="error",
+                          error="no downloadable variant found for this model")
+                return
+            if not have:
+                free = _disk_free(_studio_home() or Path.home())
+                if size and free and size > free:
+                    _set_busy(loading=False, phase="error",
+                              error=f"not enough disk: {size / 1e9:.1f} GB needed, "
+                                    f"{free / 1e9:.1f} GB free")
+                    return
+                _set_busy(phase="downloading",
+                          download={"quant": quant, "bytes": 0, "total": size, "percent": 0.0})
+                ok, err = _start_download(root, key, model, quant)
+                if not ok:
+                    _set_busy(loading=False, phase="error", error=err, download={})
+                    return
+            else:
+                _set_busy(phase="downloading",
+                          download={"quant": quant, "bytes": 0, "total": size, "percent": 0.0})
+            deadline = time.time() + _DOWNLOAD_DEADLINE_S
+            while time.time() < deadline:
+                d = _download_state(root, key, model, quant)
+                d["quant"] = quant
+                _set_busy(download=d)
+                if d["complete"]:
+                    break
+                if d["state"] == "error" and d["error"]:
+                    _set_busy(loading=False, phase="error",
+                              error=str(d["error"])[:200], download={})
+                    return
+                time.sleep(2.0)
+            else:
+                _set_busy(loading=False, phase="error",
+                          error="the download did not finish in time", download={})
+                return
+            if not _wait_resident_download(root, key, model):
+                _set_busy(loading=False, phase="error",
+                          error="the download finished but Studio does not see the weights",
+                          download={})
+                return
+            _set_busy(download={})
 
         _set_busy(phase="loading")
         body = json.dumps({"model_path": model}).encode("utf-8")
@@ -888,12 +1088,7 @@ def load_model_route(payload: dict) -> Any:
     # Studio will happily accept a load for a model whose weights are missing and turn it
     # into a multi-gigabyte download that holds its inference lock for tens of minutes --
     # observed live: a 27-minute "load" with flat VRAM and no local files. Say so instead.
-    inv_entry = {}
-    for entry in _inventory(root, key):
-        if isinstance(entry, dict) and entry.get("id") == model:
-            inv_entry = entry
-            break
-    if not (bool(inv_entry.get("path")) and not inv_entry.get("partial")):
+    if not _is_local(root, key, model):
         # Nothing on disk. Say so: the alternative is a "load" that spends tens of minutes
         # downloading and holds Studio's inference lock, which is what was reported as a freeze.
         if not _as_bool(payload.get("download"), False):
@@ -924,10 +1119,12 @@ def load_model_route(payload: dict) -> Any:
                      "busy": busy_now})
 
     allow_start = _as_bool(payload.get("start"), bool(settings["autostart"]))
+    allow_download = _as_bool(payload.get("download"), False)
     ctx_size = _as_ctx_size(settings.get("ctx_size"))
-    threading.Thread(target=_load_worker, args=(root, key, model, allow_start, ctx_size),
+    threading.Thread(target=_load_worker,
+                     args=(root, key, model, allow_start, ctx_size, allow_download),
                      name="unsloth-load", daemon=True).start()
-    return {"ok": True, "accepted": True, "target": model,
+    return {"ok": True, "accepted": True, "target": model, "download": allow_download,
             # A resident model is not the test: a live backend with the WRONG model loaded
             # needs a swap, not a start. Observed live -- this reported True while the
             # backend was up and healthy.

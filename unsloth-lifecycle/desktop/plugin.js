@@ -49,6 +49,14 @@ const NOTE = 'px-2 pb-1 text-xs text-muted-foreground'
 /** "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF" -> "LFM2.5-24B-A2B-Uncensored"
  *  Also handles the absolute Windows path Studio reports for an inventory-loaded
  *  model ("C:\models\x\Bar-9B-GGUF"), which would otherwise fill the statusbar. */
+/** {bytes,total,percent} -> "Downloading 12.4 / 27.8 GB (45%)" */
+function downloadLabel(d) {
+  if (!d) return 'Preparing download…'
+  const gb = (n) => `${(Number(n || 0) / 1e9).toFixed(1)} GB`
+  if (!d.total) return d.quant ? `Downloading ${d.quant}…` : 'Preparing download…'
+  return `Downloading ${gb(d.bytes)} / ${gb(d.total)} (${Math.round(Number(d.percent) || 0)}%)`
+}
+
 /** Seconds -> "just now" / "4 min ago" / "2 h ago". */
 function ago(seconds) {
   const s = Math.max(0, Math.round(Number(seconds) || 0))
@@ -182,11 +190,17 @@ function UnslothChip({ ctx }) {
   // Loading a big GGUF takes minutes, so /load accepts the work and returns. Only the
   // accept is waited on here; the progress comes from /status (busy.phase), which the
   // chip already polls at 1 s while that is true.
-  const load = (modelId) => {
+  const load = (modelId, download) => {
     setBusyLoad(true)
     setNotice('')
     ctx
-      .rest('/load', { method: 'POST', body: { model: modelId }, timeoutMs: 30000 })
+      // `download: true` for a model whose weights are absent: the worker then fetches the
+      // smallest GGUF variant first and loads it, reporting real progress per phase.
+      .rest('/load', {
+        method: 'POST',
+        body: download ? { model: modelId, download: true } : { model: modelId },
+        timeoutMs: 30000
+      })
       .then((result) => {
         if (!aliveRef.current) return
         setBusyLoad(false)
@@ -299,7 +313,7 @@ function UnslothChip({ ctx }) {
               // Additive and safe even when the app owns the backend, so a stopped backend
               // is not a reason to block it -- starting it is the point.
               disabled: loadInFlight || busyUnload,
-              onSelect: () => load(entry.id),
+              onSelect: () => load(entry.id, entry.local === false),
               children: [
                 jsx(Codicon, {
                   name: entry.resident ? 'check' : 'play',
@@ -341,9 +355,11 @@ function UnslothChip({ ctx }) {
           loadInFlight
             ? jsx('div', {
               className: NOTE,
-              children: phase === 'loading'
-                ? `Loading ${shortModel(loadTarget || wantModel)}…`
-                : 'Starting Unsloth (headless)…'
+              children: phase === 'downloading' || phase === 'choosing'
+                ? downloadLabel(serverBusy.download)
+                : phase === 'loading'
+                  ? `Loading ${shortModel(loadTarget || wantModel)}…`
+                  : 'Starting Unsloth (headless)…'
             })
             : serverBusy.phase === 'error' && serverBusy.error
               ? jsx('div', { className: NOTE, children: serverBusy.error })

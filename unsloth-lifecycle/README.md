@@ -120,7 +120,7 @@ It returns `reason: "timeout"`, which is exactly what core's transport verdict a
 
 ```bash
 cd "$HERMES_HOME/plugins/unsloth-lifecycle"
-python tests_regress.py          # 155 checks, exit 1 on any failure
+python tests_regress.py          # 159 checks, exit 1 on any failure
 ```
 
 `tests_regress.py` covers the parsers, URL/endpoint resolution, provider matching, the
@@ -181,6 +181,11 @@ still *succeeds*, just not locally. That is silent and expensive, so:
   (`unsloth_catalog.py`, one implementation for both halves) is applied by the catalog sync
   before it writes `providers.<name>.models`, so the picker and the chip's menu cannot
   disagree. Verified live: 13 declared ids -> 5 offered.
+- **Download & load is one click.** If the chosen model's weights are absent the worker fetches
+  the smallest *full* quant (`POST /api/hub/download`), reports real progress
+  (`/api/hub/gguf-download-progress` + `download-status`) as `busy.download`, checks free disk
+  first, then loads and waits for residency. LoRA/adapter, mmproj and `experimental/` variants
+  are skipped: the smallest entry in one repo is a 0.68 GB LoRA that cannot answer a request.
 - the chip has a **Load a model** menu listing the catalogue, and picking one loads it.
   It is manual on purpose: grabbing VRAM on a guess is your call. Two behaviours matter:
   - **it starts Studio headlessly if nothing is running** (`--api-only`, `CREATE_NO_WINDOW`),

@@ -578,22 +578,6 @@ try:
           getattr(r, "status_code", None) == 409
           and b"not on disk" in (getattr(r, "body", b"") or b""), str(getattr(r, "body", r)))
 
-    # The row flag the menu renders, against the REAL catalogue (declared ids) so it exercises
-    # the same path the chip uses.
-    _oinv0 = api._inventory
-    _real_cat = _oc2
-    api._catalogue = _real_cat
-    _first = api._declared_model_ids(api._unsloth_provider())[0]
-    api._inventory = lambda root=None, key=None: [{"id": _first, "path": ""}]
-    _cat_nl = _real_cat("http://x", "", [], True)
-    check("a model with no path on disk is flagged not-local",
-          any(e["id"] == _first and e["local"] is False for e in _cat_nl), str(_cat_nl[:2]))
-    api._inventory = lambda root=None, key=None: [{"id": _first, "path": "C:/m/x.gguf"}]
-    _cat_l = _real_cat("http://x", "", [], True)
-    check("a model with a path is flagged local",
-          any(e["id"] == _first and e["local"] is True for e in _cat_l), str(_cat_l[:2]))
-    api._inventory = _oinv0
-
     # A model whose weights are only partly on disk turns a "load" into a multi-GB download
     # that holds Studio's inference lock for tens of minutes (observed live: 27 minutes,
     # flat VRAM). Refuse it and say why, instead of silently doing that.
@@ -831,6 +815,70 @@ try:
 finally:
     if _pop is not None:
         sys.modules["unsloth_lifecycle_launch"] = _pop
+
+print("\n== download-then-load (weights absent, fetch first) ==")
+# The catalogued repos here have no weights on disk, so the honest action is: choose the
+# smallest quant, download with real progress, then load. Verify the ordering and the guards.
+_saved = (api._inventory, api._pick_variant, api._start_download, api._download_state,
+          api._wait_resident_download, api._disk_free, api._wait_resident, api._json,
+          api.threading.Thread, api._catalogue, api._desktop_app_pid, api._default_model)
+try:
+    # reuse the load-section stub so the catalogue/route behave as they do for the chip
+    _stub([], capture={})
+    api.threading.Thread = _SyncThread
+    api._inventory = lambda root=None, key=None: [{"id": "a/b-GGUF", "path": ""}]
+    api._wait_resident = lambda *a, **k: True
+    api._wait_resident_download = lambda *a, **k: True
+    api._disk_free = lambda p: 200_000_000_000
+
+    started = []
+    api._start_download = lambda r, k, m, q: (started.append((m, q)) or (True, ""))
+    api._download_state = lambda r, k, m, q: {
+        "bytes": 5_000_000_000, "total": 5_000_000_000, "percent": 100.0,
+        "complete": True, "state": "idle", "error": None}
+    api._pick_variant = lambda r, k, m: ("Q4_K_M", 5_000_000_000, False)
+    api._set_busy(loading=False, phase="", target="", since=0.0, error="", download={})
+
+    sent = {}
+    def _open(req, timeout=None):
+        sent["url"] = req.full_url
+        sent["body"] = req.data
+        return _Resp()
+    _u.urlopen = _open
+
+    r = api.load_model_route({"model": "a/b-GGUF", "download": True})
+    check("a missing model with download:true is accepted",
+          r.get("ok") is True and r.get("download") is True, str(r))
+    check("the smallest variant is fetched", started == [("a/b-GGUF", "Q4_K_M")], str(started))
+    check("after the download it loads the model",
+          sent.get("url", "").endswith("/api/inference/load")
+          and b"a/b-GGUF" in (sent.get("body") or b""), str(sent.get("url")))
+    check("the worker ends clean after download+load",
+          api._busy_snapshot()["phase"] == "done", str(api._busy_snapshot()))
+
+    # Not enough disk must stop BEFORE a multi-GB download starts.
+    api._disk_free = lambda p: 1_000_000
+    started.clear()
+    r = api.load_model_route({"model": "a/b-GGUF", "download": True})
+    snap = api._busy_snapshot()
+    check("insufficient disk refuses before downloading",
+          snap["phase"] == "error" and "not enough disk" in snap["error"] and not started,
+          str(snap))
+
+    # Choosing the smallest variant, with a real-ish variant list.
+    api._pick_variant = _saved[1]
+    api._variants = lambda r, k, m: [
+        {"quant": "Q8_0", "download_size_bytes": 27_820_099_328},
+        {"quant": "Q4_K_M", "download_size_bytes": 9_000_000_000},
+        {"quant": "Q2_K", "download_size_bytes": 3_500_000_000},
+    ]
+    check("the smallest quant wins", api._pick_variant("http://x", "", "m")[0] == "Q2_K",
+          str(api._pick_variant("http://x", "", "m")))
+finally:
+    (api._inventory, api._pick_variant, api._start_download, api._download_state,
+     api._wait_resident_download, api._disk_free, api._wait_resident, api._json,
+     api.threading.Thread, api._catalogue, api._desktop_app_pid, api._default_model) = _saved
+    api._set_busy(loading=False, phase="", target="", since=0.0, error="", download={})
 
 print()
 if fails:
