@@ -626,6 +626,13 @@ try:
                 "audio-cpp/audio.cpp-gguf/ACE-Step1.5-GGUF",
                 "CC-TM/Qwen3-TTS-GGUF"):
         check(f"non-chat filtered: {bad.split('/')[-1]}", not api._is_chat_model({}, bad), bad)
+    # Residency must not rescue a non-chat model: Studio frequently has a TTS model loaded
+    # (measured: Chatterbox-Turbo), and the menu offered it as a load target.
+    tts_id = "audio-cpp/audio.cpp-gguf/Chatterbox-Turbo-GGUF"
+    resid_cat = api._catalogue("http://x", "", [tts_id], studio_up=False)
+    check("a resident TTS model is not offered as a load target",
+          tts_id not in [e["id"] for e in resid_cat], str([e["id"] for e in resid_cat][:3]))
+
     for good in ("AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
                  "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP",
                  "prism-ml/Ternary-Bonsai-2.5-27B-GGUF"):
@@ -712,10 +719,21 @@ try:
         return {"data": []}
     api._json = _counting
     api._desktop_app_pid = lambda *a, **k: 0
+    # A cold inventory cache costs one extra fetch, then it is cached for 5 minutes; /v1/models
+    # must never be touched (it measured 32 s on this host).
+    api._INVENTORY_AT, api._INVENTORY_CACHE = 0.0, []
+    calls.clear()
     api.status()
-    check("status makes no /v1/models call",
-          not any(u.endswith("/v1/models") for u in calls), str(calls))
-    check("status makes exactly 2 HTTP calls", len(calls) == 2, str(calls))
+    first = list(calls)
+    calls.clear()
+    api.status()
+    second = list(calls)
+    check("status never calls /v1/models",
+          not any(u.endswith("/v1/models") for u in first + second), str(first + second))
+    check("inventory is fetched once, then served from cache",
+          sum(u.endswith("/api/models/local") for u in first) == 1
+          and sum(u.endswith("/api/models/local") for u in second) == 0, str(second))
+    check("a warm status makes exactly 2 HTTP calls", len(second) == 2, str(second))
 finally:
     api._json = _oj3
 

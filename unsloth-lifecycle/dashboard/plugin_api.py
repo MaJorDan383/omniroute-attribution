@@ -360,9 +360,12 @@ def _inventory(root: str, key: str) -> list:
     if _INVENTORY_AT and (now - _INVENTORY_AT) < _INVENTORY_TTL_S:
         return _INVENTORY_CACHE
     data = _json(f"{root}/api/models/local", key, 2.0)
-    entries = data.get("models") if isinstance(data, dict) else None
-    if isinstance(entries, list):
-        _INVENTORY_CACHE = entries
+    if isinstance(data, dict):
+        # Any successful answer settles the cache, including one with no "models" list: that
+        # means "no models", not "unknown". Stamping only when a list came back meant a
+        # response in another shape refetched on EVERY poll -- the exact cost being avoided.
+        entries = data.get("models")
+        _INVENTORY_CACHE = entries if isinstance(entries, list) else []
         _INVENTORY_AT = now
     return _INVENTORY_CACHE
 
@@ -426,8 +429,10 @@ def _catalogue(root: str, key: str, resident=(), studio_up: bool = True) -> list
     ``clip-vit-large-patch14``, bare ``ref:...`` handles), which turns the menu into noise.
     Inventory metadata is consulted only to classify an id.
 
-    The resident model is always included even if it would be filtered: it is real, and the
-    menu has to be able to show what is currently held.
+    Strictly chat-only: a resident model is NOT exempt. Studio frequently holds a TTS or STT
+    model (measured live: Chatterbox-Turbo was resident), and exempting the resident one put
+    it in the menu as a load target. Residency is reported separately by /status, so nothing
+    is lost by leaving it out here.
     """
     resident = [m for m in (resident or ()) if m]
     inv = {}
@@ -440,8 +445,8 @@ def _catalogue(root: str, key: str, resident=(), studio_up: bool = True) -> list
                 inv[entry["id"]] = entry
 
     ids = [m for m in _declared_model_ids(_unsloth_provider())
-           if m in resident or _is_chat_model(inv.get(m), m)]
-    ids += [m for m in resident if m not in ids]
+           if _is_chat_model(inv.get(m), m)]
+    ids += [m for m in resident if _is_chat_model(inv.get(m), m) and m not in ids]
 
     seen = set()
     out = []
