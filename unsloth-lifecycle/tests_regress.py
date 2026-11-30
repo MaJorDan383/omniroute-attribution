@@ -737,8 +737,22 @@ try:
 finally:
     api._json = _oj3
 
+print("\n== the shared launcher resolves from this half ==")
+# This bug shipped because every spawn test stubbed _launcher(): the stub hid a wrong path
+# (it looked in plugins/ instead of the plugin dir), and the chip reported an attribute error
+# on headless start. Exercise the REAL loader.
+_pop = sys.modules.pop("unsloth_lifecycle_launch", None)
+try:
+    _lm = api._launcher()
+    check("the launcher module loads from this half",
+          hasattr(_lm, "spawn_server") and hasattr(_lm, "port_open"), _lm.__name__)
+    check("it is read from the plugin's own directory",
+          Path(_lm.__file__).parent.name == "unsloth-lifecycle", str(_lm.__file__))
+finally:
+    if _pop is not None:
+        sys.modules["unsloth_lifecycle_launch"] = _pop
+
 print()
-if fails:print()
 if fails:
     print("FAILURES:", fails)
     sys.exit(1)

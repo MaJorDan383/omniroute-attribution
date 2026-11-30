@@ -311,9 +311,14 @@ def _launcher():
     """
     name = "unsloth_lifecycle_launch"
     mod = sys.modules.get(name)
-    if mod is not None:
+    if mod is not None and hasattr(mod, "spawn_server"):
         return mod
-    path = _PLUGIN_DIR.parent / "unsloth_launch.py"
+    # ``_PLUGIN_DIR`` IS the plugin directory, so the launcher sits directly in it. It was
+    # built as ``_PLUGIN_DIR.parent / ...``, which looked in ``plugins/`` and raised
+    # FileNotFoundError from the worker -- surfacing in the chip as an attribute error.
+    path = _PLUGIN_DIR / "unsloth_launch.py"
+    if not path.is_file():
+        raise FileNotFoundError(f"unsloth_launch.py missing from {_PLUGIN_DIR}")
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
@@ -767,10 +772,10 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool, ctx_size: i
                 _set_busy(loading=False, phase="error",
                           error="could not find the Unsloth Studio install")
                 return
-            port = _launcher().DEFAULT_PORT
             parsed = urllib.parse.urlparse(root)
-            if parsed.port:
-                port = parsed.port
+            # The port is the one Hermes will talk to. Reading it off the launcher module
+            # added an attribute lookup that could fail; the URL is the actual source of truth.
+            port = parsed.port or 8888
             # Never spawn a duplicate: something may already hold the port and be booting,
             # and Studio's --api-only does not abort on an existing instance -- it silently
             # binds 8889 and Hermes never talks to it.
