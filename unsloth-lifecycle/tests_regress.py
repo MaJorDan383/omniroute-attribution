@@ -615,6 +615,22 @@ try:
     finally:
         api._json = _oj5
 
+    # The filter has to work on names, because Studio's inventory lies: it reports
+    # SenseVoice and sensevoice/parakeet as task=text-generation, and does not list the
+    # bundled audio models at all. These are the shapes actually sitting in the config.
+    for bad in ("unsloth/embeddinggemma-2-GGUF", "openai/whisper-base",
+                "handy-computer/SenseVoiceSmall-gguf",
+                "handy-computer/parakeet-unified-en-0.6b-gguf",
+                "handy-computer/lang-id-voxlingua107-ecapa-gguf",
+                "audio-cpp/audio.cpp-gguf/Chatterbox-Turbo-GGUF",
+                "audio-cpp/audio.cpp-gguf/ACE-Step1.5-GGUF",
+                "CC-TM/Qwen3-TTS-GGUF"):
+        check(f"non-chat filtered: {bad.split('/')[-1]}", not api._is_chat_model({}, bad), bad)
+    for good in ("AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
+                 "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-GGUF-MTP",
+                 "prism-ml/Ternary-Bonsai-2.5-27B-GGUF"):
+        check(f"chat model kept: {good.split('/')[-1]}", api._is_chat_model({}, good), good)
+
     # /status must carry the menu and the progress fields the chip reads.
     _stub([])
     st = api._busy_snapshot()

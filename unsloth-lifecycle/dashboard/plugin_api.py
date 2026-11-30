@@ -346,6 +346,10 @@ _NON_CHAT_TASK_HINTS = (
 _NON_CHAT_NAME_MARKERS = (
     "embed", "tts", "stt", "whisper", "sensevoice", "chatterbox", "ace-step",
     "audio.cpp", "vocoder", "clip-", "vae", "musicgen", "diffusion", "rerank",
+    # speech/audio tooling that reports task=None or even "text-generation" in Studio's
+    # inventory, so metadata cannot be trusted to catch it:
+    "parakeet", "voxlingua", "lang-id", "ecapa", "silero", "diariz", "wav2vec",
+    "hubert", "transcrib", "nanocodec", "-asr", "asr-", "speaker",
 )
 
 
@@ -383,6 +387,34 @@ def _is_chat_model(entry: Any, model_id: str = "") -> bool:
             return False
     low = (model_id or "").lower()
     return not any(marker in low for marker in _NON_CHAT_NAME_MARKERS)
+
+
+_CACHE_DIRNAME = "unsloth-lifecycle"
+
+
+def _cache_file(name: str) -> Path:
+    return _hermes_home() / "cache" / _CACHE_DIRNAME / name
+
+
+def _read_cache(name: str) -> Any:
+    try:
+        return json.loads(_cache_file(name).read_text(encoding="utf-8"))
+    except Exception:  # health: allow BLE001
+        return None
+
+
+def _write_cache(name: str, payload: Any) -> None:
+    """Best-effort snapshot; telemetry must never break a status read."""
+    try:
+        path = _cache_file(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except Exception:  # health: allow BLE001
+        pass
+
+
+def _breadcrumb(payload: dict) -> None:
+    _write_cache("last_empty_status.json", payload)
 
 
 def _catalogue(root: str, key: str, resident=(), studio_up: bool = True) -> list:
@@ -423,6 +455,14 @@ def _catalogue(root: str, key: str, resident=(), studio_up: bool = True) -> list
             "label": str(entry.get("display_name") or mid),
             "resident": mid in resident,
         })
+    if out:
+        # Remember the last non-empty list: the menu keeps offering what it last saw even if
+        # every live source is unavailable for a poll.
+        _write_cache("catalog.json", out)
+        return out
+    cached = _read_cache("catalog.json")
+    if isinstance(cached, list):
+        return [e for e in cached if isinstance(e, dict) and e.get("id")]
     return out
 
 
@@ -486,7 +526,22 @@ def status() -> dict:
     loaded, studio_loading = _inference_state(root, key) if up else ([], [])
     app_pid = _desktop_app_pid()
 
-    configured_model, default_model, default_stale = _resolve_target(_unsloth_provider(), loaded)
+    prov = _unsloth_provider()
+    configured_model, default_model, default_stale = _resolve_target(prov, loaded)
+    models = _catalogue(root, key, loaded, up)
+    if not models:
+        # Breadcrumb instead of silence: an empty menu must leave evidence of WHY (nothing
+        # is logged for a 200 response, and this backend cannot be queried without a
+        # session cookie).
+        _breadcrumb({
+            "at": time.time(),
+            "hermes_home": str(_hermes_home()),
+            "config_found": (_hermes_home() / "config.yaml").is_file(),
+            "provider_keys": sorted(prov) if isinstance(prov, dict) else [],
+            "declared": len(_declared_model_ids(prov)) if isinstance(prov, dict) else 0,
+            "studio_up": up,
+            "resident": loaded,
+        })
     runtime = _read_json_file(_PLUGIN_DIR / _RUNTIME_NAME)
     diagnostics = {
         "last_start_error": str(runtime.get("last_start_error") or ""),
@@ -507,7 +562,7 @@ def status() -> dict:
         "model": loaded[0] if loaded else "",
         # The chip's Load menu is built from this, so it can only ever offer models the
         # config still declares (i.e. ones the catalog sync did not prune as deleted).
-        "models": _catalogue(root, key, loaded, up),
+        "models": models,
         # Studio's own loading list wins over our bookkeeping: a load started in the GUI (or
         # one whose POST returned early) still shows as progress instead of "nothing happening".
         "studio_loading": studio_loading,
@@ -585,11 +640,40 @@ def unload() -> Any:
 _TOGGLE_KEYS = ("unload_on_switch", "autostart")
 
 
+def _hermes_home() -> Path:
+    """This profile's Hermes home, resolved without trusting the environment.
+
+    The dashboard backend is started by ``Hermes_Dashboard.vbs``, not by the CLI, so it may
+    not carry ``HERMES_HOME`` at all. The plugin's own path is the reliable anchor:
+    ``<home>/plugins/<id>/dashboard/plugin_api.py``.
+    """
+    env = str(os.environ.get("HERMES_HOME") or "").strip()
+    for cand in (Path(env) if env else None,
+                 _PLUGIN_DIR.parent.parent,
+                 Path.home() / "AppData" / "Local" / "hermes",
+                 Path.home() / ".hermes"):
+        if cand is not None and (cand / "config.yaml").is_file():
+            return cand
+    return _PLUGIN_DIR.parent.parent
+
+
 def _unsloth_provider() -> dict:
     try:
         from hermes_cli.config import load_config_readonly
 
         prov = ((load_config_readonly() or {}).get("providers") or {}).get("unsloth")
+        if isinstance(prov, dict) and prov:
+            return prov
+    except Exception:  # health: allow BLE001
+        pass
+    # Fallback: read the file ourselves. This is what made the menu render empty while the
+    # identical call worked in every other process -- the dashboard backend could not import
+    # or reach the CLI config helper, so the catalogue resolved to nothing.
+    try:
+        import yaml
+
+        cfg = yaml.safe_load((_hermes_home() / "config.yaml").read_text(encoding="utf-8")) or {}
+        prov = ((cfg.get("providers") or {}).get("unsloth")) or {}
         return prov if isinstance(prov, dict) else {}
     except Exception:  # health: allow BLE001
         return {}
