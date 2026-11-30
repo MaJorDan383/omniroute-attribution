@@ -879,6 +879,27 @@ finally:
      api._wait_resident_download, api._disk_free, api._wait_resident, api._json,
      api.threading.Thread, api._catalogue, api._desktop_app_pid, api._default_model) = _saved
     api._set_busy(loading=False, phase="", target="", since=0.0, error="", download={})
+print("\n== on-disk detection asks Studio for the real path ==")
+# The weights on this host live in Voxta's HF cache, not under any Hermes/Unsloth/LM Studio
+# directory. Guessing from those roots produced a wrong conclusion ("nothing is installed");
+# /api/models/cached-model-path is the authority, and the file is then stat'ed.
+import tempfile as _tf
+_j6 = api._json
+_probe = Path(_tf.gettempdir()) / "ul_cached_probe.gguf"
+try:
+    _probe.write_bytes(b"x")
+    api._json = lambda url, key, timeout=2.5: ({"path": str(_probe), "is_dir": False}
+                                               if "cached-model-path" in url else None)
+    check("an existing cached path counts as on disk", bool(api._cached_path("http://x", "", "m", "Q4")))
+    check("_is_local follows the same path", api._is_local("http://x", "", "m") is True)
+    _probe.unlink()
+    api._json = lambda url, key, timeout=2.5: ({"path": str(_probe), "is_dir": False}
+                                               if "cached-model-path" in url else None)
+    check("a reported path that is gone does not count", api._cached_path("http://x", "", "m", "Q4") == "")
+finally:
+    api._json = _j6
+    if _probe.exists():
+        _probe.unlink()
 
 print()
 if fails:

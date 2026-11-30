@@ -120,7 +120,7 @@ It returns `reason: "timeout"`, which is exactly what core's transport verdict a
 
 ```bash
 cd "$HERMES_HOME/plugins/unsloth-lifecycle"
-python tests_regress.py          # 159 checks, exit 1 on any failure
+python tests_regress.py          # 162 checks, exit 1 on any failure
 ```
 
 `tests_regress.py` covers the parsers, URL/endpoint resolution, provider matching, the

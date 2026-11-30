@@ -803,25 +803,20 @@ def _is_loadable_variant(v: dict) -> bool:
 def _pick_variant(root: str, key: str, repo_id: str) -> tuple:
     """``(quant, bytes, already_complete)``: a finished variant if there is one, else smallest.
 
-    "Finished" comes from the per-variant download job state. Every other signal Studio offers
-    is wrong on this host: the inventory ``path`` is empty for a model that is downloaded,
-    loaded and serving, the variant ``downloaded`` flag reads False for that same model, and
-    ``/api/hub/cached-gguf`` returns 0 entries. The job state is the one that matched reality.
+    "Finished" means the file exists, verified through ``_cached_path``: Studio's inventory
+    ``path``, the variant ``downloaded`` flag, ``complete_on_disk`` and ``/api/hub/cached-gguf``
+    all read wrong on this host, but ``/api/models/cached-model-path`` returns the real file.
 
     Smallest otherwise: these repos include a 27.8 GB Q8_0, and picking the biggest by default
     is how a "load" becomes an overnight download.
     """
-    q = urllib.parse.quote(repo_id, safe="")
     best = None
     for v in _variants(root, key, repo_id):
         quant = str(v.get("quant") or "")
         if not quant or not _is_loadable_variant(v):
             continue
         size = int(v.get("download_size_bytes") or v.get("size_bytes") or 0)
-        vq = urllib.parse.quote(quant, safe="")
-        state = _json(f"{root}/api/hub/download-status?repo_id={q}&gguf_variant={vq}",
-                      key, 5.0) or {}
-        if str(state.get("state") or "") == "complete":
+        if _cached_path(root, key, repo_id, quant):
             return quant, size, True
         if best is None or (size and (not best[1] or size < best[1])):
             best = (quant, size)
@@ -837,6 +832,26 @@ def _disk_free(path) -> int:
         return 0
 
 
+def _cached_path(root: str, key: str, repo_id: str, variant: str = "") -> str:
+    """Absolute path Studio reports for cached weights, or "" if it is not there.
+
+    This is the only authoritative answer: ``/api/models/cached-model-path`` returns the real
+    file. The weights on this host live in Voxta's HF cache
+    (``%LOCALAPPDATA%\\Voxta\\Data\\Models\\HuggingFace\\hub``), which is why searching
+    Hermes/LM Studio/Unsloth home directories found nothing and led to the wrong conclusion
+    that no weights were installed.
+    """
+    q = urllib.parse.quote(repo_id, safe="")
+    url = f"{root}/api/models/cached-model-path?repo_id={q}"
+    if variant:
+        url += "&variant=" + urllib.parse.quote(variant, safe="")
+    data = _json(url, key, 10.0)
+    path = str((data or {}).get("path") or "") if isinstance(data, dict) else ""
+    if path and Path(path).exists():
+        return path
+    return ""
+
+
 def _is_local(root: str, key: str, model: str) -> bool:
     """Are this model's weights on disk?
 
@@ -844,7 +859,9 @@ def _is_local(root: str, key: str, model: str) -> bool:
     was downloaded, loaded and served while that field was empty. The per-variant
     ``downloaded`` flag is the reliable signal, and it is cached with the variant list.
     """
-    # See _pick_variant: the job state is the only signal that matches reality here.
+    if _cached_path(root, key, model):
+        return True
+    # No variant named: Studio answers with the repo's snapshot directory when it has one.
     if _pick_variant(root, key, model)[2]:
         return True
     for entry in _inventory(root, key):
