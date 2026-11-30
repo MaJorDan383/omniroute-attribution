@@ -418,6 +418,7 @@ print("\n== POST /load: async accept, catalogue, headless start ==")
 _oj2, _op2, _od2 = api._json, api._desktop_app_pid, api._default_model
 _ol2, _oc2, _osh2, _owh2 = api._launcher, api._catalogue, api._studio_home, api._wait_health
 _owr2 = api._wait_resident
+_oinv_orig = api._inventory
 _othr2 = api.threading.Thread
 import urllib.request as _u
 saved_open = _u.urlopen
@@ -463,6 +464,10 @@ def _stub(resident, healthy=True, app_pid=0, default_model="a/b-GGUF", capture=N
     api._default_model = lambda root, key: default_model
     api._catalogue = lambda root=None, key=None, resident=(), studio_up=True: [
         {"id": m, "label": m, "resident": m in list(resident)} for m in models]
+    # Default: every catalogue model looks installed, so the load-path tests exercise the
+    # load; the not-on-disk tests below override this deliberately.
+    api._inventory = lambda root=None, key=None: [
+        {"id": m, "path": f"C:/models/{m}.gguf"} for m in models]
     _u.urlopen = _open
     api._wait_resident = lambda *a, **k: True
     api._set_busy(loading=False, phase="", target="", since=0.0, error="")
@@ -564,17 +569,42 @@ try:
           str(api._busy_snapshot()))
     api._wait_resident = lambda *a, **k: True
 
+    # Nothing on disk at all is the common case here (no LLM weights were installed): a
+    # "load" would be a silent multi-GB download that holds Studio's lock for tens of minutes.
+    _stub([], capture=sent)
+    api._inventory = lambda root=None, key=None: [{"id": "a/b-GGUF", "path": ""}]
+    r = api.load_model_route({"model": "a/b-GGUF"})
+    check("loading a not-on-disk model is refused with an explanation",
+          getattr(r, "status_code", None) == 409
+          and b"not on disk" in (getattr(r, "body", b"") or b""), str(getattr(r, "body", r)))
+
+    # The row flag the menu renders, against the REAL catalogue (declared ids) so it exercises
+    # the same path the chip uses.
+    _oinv0 = api._inventory
+    _real_cat = _oc2
+    api._catalogue = _real_cat
+    _first = api._declared_model_ids(api._unsloth_provider())[0]
+    api._inventory = lambda root=None, key=None: [{"id": _first, "path": ""}]
+    _cat_nl = _real_cat("http://x", "", [], True)
+    check("a model with no path on disk is flagged not-local",
+          any(e["id"] == _first and e["local"] is False for e in _cat_nl), str(_cat_nl[:2]))
+    api._inventory = lambda root=None, key=None: [{"id": _first, "path": "C:/m/x.gguf"}]
+    _cat_l = _real_cat("http://x", "", [], True)
+    check("a model with a path is flagged local",
+          any(e["id"] == _first and e["local"] is True for e in _cat_l), str(_cat_l[:2]))
+    api._inventory = _oinv0
+
     # A model whose weights are only partly on disk turns a "load" into a multi-GB download
     # that holds Studio's inference lock for tens of minutes (observed live: 27 minutes,
     # flat VRAM). Refuse it and say why, instead of silently doing that.
     _stub([], capture=sent)
     _oinv = api._inventory
-    api._inventory = lambda root, key: [
-        {"id": "a/b-GGUF", "partial": True, "task": None, "audio_type": None}]
+    api._inventory = lambda root=None, key=None: [
+        {"id": "a/b-GGUF", "path": "C:/m/x.gguf", "partial": True, "task": None,
+         "audio_type": None}]
     r = api.load_model_route({})
-    check("a partly-downloaded model is refused with an explanation",
-          getattr(r, "status_code", None) == 409
-          and b"partially on disk" in (getattr(r, "body", b"") or b""), str(getattr(r, "body", r)))
+    check("a partly-downloaded model is refused (same not-on-disk guard)",
+          getattr(r, "status_code", None) == 409, str(getattr(r, "body", r)))
     api._inventory = _oinv
 
     # A resident model is not what decides "starting_backend" -- a healthy backend with the
@@ -646,6 +676,7 @@ try:
 finally:
     api._json, api._desktop_app_pid, api._default_model = _oj2, _op2, _od2
     api._launcher, api._catalogue, api._studio_home = _ol2, _oc2, _osh2
+    api._inventory = _oinv_orig
     api._wait_health = _owh2
     api._wait_resident = _owr2
     api.threading.Thread = _othr2

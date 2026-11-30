@@ -468,6 +468,10 @@ def _catalogue(root: str, key: str, resident=(), studio_up: bool = True) -> list
             "id": mid,
             "label": str(entry.get("display_name") or mid),
             "resident": mid in resident,
+            # Studio reports ``path`` and a size only for weights it can point at. A model
+            # with neither is a catalog entry whose blobs are absent: "loading" it downloads
+            # multi-GB weights first, which is exactly what looked like a frozen load.
+            "local": bool(entry.get("path")) and not entry.get("partial"),
         })
     if out:
         # Remember the last non-empty list: the menu keeps offering what it last saw even if
@@ -889,12 +893,16 @@ def load_model_route(payload: dict) -> Any:
         if isinstance(entry, dict) and entry.get("id") == model:
             inv_entry = entry
             break
-    if inv_entry.get("partial"):
-        return JSONResponse(
-            status_code=409,
-            content={"ok": False,
-                     "error": f"{model} is only partially on disk — loading it would download "
-                              "the rest and hold Unsloth busy. Finish the download in Studio first."})
+    if not (bool(inv_entry.get("path")) and not inv_entry.get("partial")):
+        # Nothing on disk. Say so: the alternative is a "load" that spends tens of minutes
+        # downloading and holds Studio's inference lock, which is what was reported as a freeze.
+        if not _as_bool(payload.get("download"), False):
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False,
+                         "error": f"{model} is not on disk — its weights would have to be "
+                                  "downloaded first. Download it in Studio, or send "
+                                  "{\"download\": true} to fetch it here."})
 
     if resident and resident[0] == model:
         return {"ok": True, "loaded": model, "note": "already loaded"}

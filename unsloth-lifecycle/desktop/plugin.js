@@ -306,10 +306,18 @@ function UnslothChip({ ctx }) {
                   className: 'mr-2 text-xs'
                 }),
                 shortModel(entry.id),
+                // Weights absent: clicking is honest about it (the route answers 409 with the
+                // explanation) rather than appearing to load and hanging.
+                entry.local === false
+                  ? jsx('span', {
+                    className: 'ml-2 text-[0.6875rem] text-muted-foreground',
+                    children: 'not on disk'
+                  })
+                  : null,
                 entry.id === wantModel
                   ? jsx('span', {
                     className: 'ml-2 text-[0.6875rem] text-muted-foreground',
-                    children: 'default'
+                    children: 'Hermes default'
                   })
                   : null
               ]

@@ -48,7 +48,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-MODULE_VERSION = 23
+MODULE_VERSION = 24
 
 # ── defaults (all overridable through plugins.entries.unsloth-lifecycle.settings) ──
 DEFAULT_PROVIDER = "unsloth"
@@ -883,6 +883,13 @@ def _sync_models(base_url: str, key: str, provider: str,
         if hidden:
             logger.info("unsloth-lifecycle: hiding %d non-chat model(s) from providers.%s: %s",
                         len(hidden), provider, ", ".join(hidden[:6]))
+            # With discovery on, Hermes enumerates Studio's /v1/models at runtime and the
+            # hidden ids come straight back into the picker. The declared map is curated, so
+            # discovery has to be off for the filter to mean anything.
+            if prov.get("discover_models") is not False:
+                prov["discover_models"] = False
+                logger.info("unsloth-lifecycle: discover_models=false for providers.%s "
+                            "(the declared list is the curated one)", provider)
         ordered = kept
 
         # A no-op sync must not touch config.yaml. Comparing sets is enough: ``ordered``
