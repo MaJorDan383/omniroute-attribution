@@ -135,7 +135,6 @@ function UnslothChip({ ctx }) {
   const loadInFlight = Boolean(serverBusy.loading) || busyLoad
   const phase = serverBusy.phase || ''
   const loadTarget = serverBusy.target || ''
-  const canUnload = Boolean(state.can_unload)
   // Hermes always requests the configured default. Studio keeps whatever was last
   // picked, so "something is resident" is often the WRONG model -- that mismatch is
   // why the Load button used to sit dead.
@@ -373,7 +372,7 @@ function UnslothChip({ ctx }) {
           (state.models || []).length > MAX_MENU_MODELS
             ? jsx('div', {
               className: NOTE,
-              children: `…and ${(state.models || []).length - MAX_MENU_MODELS} more (set one as the default to load it)`
+              children: `+${(state.models || []).length - MAX_MENU_MODELS} more`
             })
             : null,
           !(state.models || []).length
@@ -381,7 +380,7 @@ function UnslothChip({ ctx }) {
               className: NOTE,
               // The list comes from providers.unsloth.models, so a closed Studio is not the
               // reason it would be empty -- say what is actually true.
-              children: 'No models configured for the unsloth provider yet. The plugin fills this from Studio the first time it runs; you can also add ids to providers.unsloth.models.'
+              children: 'No models yet — add ids to providers.unsloth.models.'
             })
             : null,
           // /load returns on accept, so this is the only truthful progress signal.
@@ -407,24 +406,24 @@ function UnslothChip({ ctx }) {
           !up && !loadInFlight
             ? jsx('div', {
               className: NOTE,
-              children: 'The backend is not running — pick a model and it starts headlessly, no GUI needed.'
+              children: 'Backend off — picking a model starts it.'
             })
             : up && !loaded.length && !loadInFlight
               ? jsx('div', {
                 className: NOTE,
-                children: 'Nothing is resident, so Unsloth turns 404 and fall back to another provider.'
+                children: 'Nothing loaded — turns will fall back to another provider.'
               })
               : serverBusy.phase === 'error'
                 ? null
                 : state.default_stale
                   ? jsx('div', {
                     className: NOTE,
-                    children: `Hermes' configured default (${shortModel(state.configured_model)}) no longer exists — repoint it in Hermes.`
+                    children: `Default gone: ${shortModel(state.configured_model)}`
                   })
                   : needsLoad && !loadInFlight
                     ? jsx('div', {
                       className: NOTE,
-                      children: `Resident model is not the one Hermes requests${wantModel ? ` (${shortModel(wantModel)})` : ''}.`
+                      children: `Hermes wants ${wantModel ? shortModel(wantModel) : 'another model'}`
                     })
                     : null,
           // The load/unload actions now live on each row above, so the only global action left
@@ -448,15 +447,12 @@ function UnslothChip({ ctx }) {
               ]
             })
             : null,
-          !up && state.ok !== false
-            ? jsx('div', { className: NOTE, children: 'The backend is stopped already — nothing is held.' })
-            : null,
           // A resident model missing from the catalog has no row to act on. Say so instead of
           // leaving it invisible: that was the dead end that made a global unload necessary.
           up && loaded.filter((m) => !((state.models || []).some((e) => e.id === m))).length
             ? jsx('div', {
               className: NOTE,
-              children: `Resident but not in the model list: ${loaded
+              children: `Not in list: ${loaded
                 .filter((m) => !((state.models || []).some((e) => e.id === m)))
                 .map(shortModel)
                 .join(', ')}`
@@ -468,11 +464,8 @@ function UnslothChip({ ctx }) {
           state.app_owned && loaded.length
             ? jsx('div', {
               className: NOTE,
-              children: 'This backend is owned by the desktop app — unloading here frees it anyway, and Studio will reload on demand.'
+              children: 'Owned by the desktop app — Studio will reload on demand.'
             })
-            : null,
-          canUnload && !busy
-            ? jsx('div', { className: NOTE, children: 'Unload frees the weights but leaves the server up, so the next turn only reloads them.' })
             : null,
           notice ? jsx('div', { className: NOTE, children: notice }) : null,
           jsx(DropdownMenuSeparator, {}),
@@ -489,7 +482,7 @@ function UnslothChip({ ctx }) {
           }),
           jsx('div', {
             className: NOTE,
-            children: 'Applies to the next turn that runs on a different provider.'
+            children: 'Next turn on another provider.'
           })
         ]
       })
