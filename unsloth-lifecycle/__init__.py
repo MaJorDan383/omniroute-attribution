@@ -240,11 +240,6 @@ def _read_settings() -> dict:
         "autostart": True,
         "sync_models": True,
         "unload_on_switch": True,
-        # Hermes refuses a served context under 64000 tokens. Studio otherwise lets
-        # llama-server use the model's native length (60,160 for some GGUFs), which is
-        # below that floor and makes every turn fail. Pinning it keeps autostart usable.
-        # 0 = leave it to Studio.
-        "ctx_size": 65536,
         "studio_home": "",
     }
     try:
@@ -263,7 +258,6 @@ def _read_settings() -> dict:
         # "false" would otherwise be truthy and quietly keep autostart on.
         for flag in ("autostart", "sync_models", "unload_on_switch"):
             out[flag] = _as_bool(out[flag], default=True)
-        out["ctx_size"] = _as_ctx_size(out.get("ctx_size"))
         # The provider block is the source of truth for the endpoint when the plugin
         # setting was left default: a user who repointed providers.unsloth should not
         # have to repoint the plugin too.
@@ -522,29 +516,6 @@ def _hidden_popen_kwargs() -> dict:
     return _load_launcher().hidden_popen_kwargs()
 
 
-def _as_ctx_size(value) -> int:
-    """Coerce ``ctx_size`` to a plausible token count, or 0 to leave it to Studio."""
-    try:
-        n = int(str(value).strip())
-    except Exception:  # health: allow BLE001
-        return 0
-    if n <= 0:
-        return 0
-    return n if 2048 <= n <= (1 << 20) else 0
-
-
-def _ctx_env() -> dict:
-    """Pin llama-server's context via ``LLAMA_ARG_CTX_SIZE`` when autostarting.
-
-    Studio reads that env var and ``_inherited_ctx_size()`` documents it as "kept by the
-    launch", so it wins over the model's native length. Without it a GGUF whose native
-    context is 60,160 makes every Hermes turn fail its 64K minimum. Only applied to a
-    server this plugin starts -- when the desktop app owns the backend, the app decides.
-    """
-    size = _as_ctx_size(_settings().get("ctx_size"))
-    return {"LLAMA_ARG_CTX_SIZE": str(size)} if size else {}
-
-
 def _desktop_app_pid() -> int:
     """PID of ``unsloth-studio.exe``, or 0 when the app is not running.
 
@@ -664,7 +635,7 @@ def _spawn_server(home: Path, base_url: str) -> bool:
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
-        "env": {**_clean_env(), **_ctx_env(), **_desktop_owner_env(home)},
+        "env": {**_clean_env(), **_desktop_owner_env(home)},
         **_hidden_popen_kwargs(),
     }
 

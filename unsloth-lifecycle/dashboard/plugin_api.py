@@ -95,7 +95,7 @@ def _settings() -> dict:
         return dict(_SETTINGS_CACHE)
     out = {"provider": "unsloth", "base_url": _DEFAULT_BASE_URL,
            "key_env": _DEFAULT_KEY_ENV, "unload_on_switch": True,
-           "autostart": True, "ctx_size": 0, "studio_home": ""}
+           "autostart": True, "studio_home": ""}
     try:
         from hermes_cli.config import load_config_readonly
 
@@ -112,14 +112,10 @@ def _settings() -> dict:
                 out["autostart"] = _as_bool(user["autostart"], True)
             if user.get("studio_home"):
                 out["studio_home"] = str(user["studio_home"])
-            if "ctx_size" in user:
-                out["ctx_size"] = _as_ctx_size(user["ctx_size"])
         override = _read_json_file(_PLUGIN_DIR / _OVERRIDE_NAME)
         for flag in ("unload_on_switch", "autostart"):
             if flag in override:
                 out[flag] = _as_bool(override[flag], out[flag])
-        if "ctx_size" in override:
-            out["ctx_size"] = _as_ctx_size(override["ctx_size"])
         # The provider block wins for the endpoint, matching the agent half.
         prov = (cfg.get("providers") or {}).get(out["provider"]) or {}
         if isinstance(prov, dict):
@@ -312,15 +308,6 @@ def _loaded_models(root: str, key: str) -> list[str]:
     return _inference_state(root, key)[0]
 
 
-def _as_ctx_size(value: Any) -> int:
-    """Coerce ``ctx_size`` to a plausible token count, or 0 to leave it to Studio."""
-    try:
-        n = int(str(value).strip())
-    except Exception:  # health: allow BLE001
-        return 0
-    return n if 2048 <= n <= (1 << 20) else 0
-
-
 def _launcher():
     """The shared headless launcher (``../../unsloth_launch.py``).
 
@@ -502,7 +489,7 @@ def _wait_health(root: str, key: str, deadline_s: float = 180.0) -> bool:
 
 # One load at a time, tracked so the chip can show progress and never double-spawns.
 _BUSY: dict = {"loading": False, "phase": "", "target": "", "since": 0.0, "error": "",
-               "download": {}}
+               "download": {}, "warning": ""}
 _BUSY_LOCK = threading.Lock()
 
 
@@ -800,6 +787,73 @@ def _is_loadable_variant(v: dict) -> bool:
     return True
 
 
+def _studio_setting(key: str):
+    """One ``app_settings`` row from Studio's own store, or None. Read-only, best-effort."""
+    try:
+        import sqlite3
+
+        home = _studio_home()
+        if home is None:
+            return None
+        db = Path(home) / "studio.db"
+        if not db.is_file():
+            return None
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            row = con.execute("select value_json from app_settings where key = ?", (key,)).fetchone()
+        finally:
+            con.close()
+        return json.loads(row[0]) if row and row[0] else None
+    except Exception:  # health: allow BLE001
+        return None
+
+
+def _last_loaded_variant(repo_id: str) -> str:
+    """The variant Studio itself last loaded for this repo, if it recorded one."""
+    rec = _studio_setting("last_local_model_load")
+    if isinstance(rec, dict) and str(rec.get("id") or "") == repo_id:
+        return str(rec.get("gguf_variant") or "")
+    return ""
+
+
+def _saved_variants(repo_id: str) -> dict:
+    """Variants this repo has SAVED load settings for, per Studio's own store.
+
+    Studio keys its per-model settings as ``"<repo>:<variant>"`` in
+    ``app_settings.openai_api_auto_switch_overrides`` (custom_context_length, llama_extra_args,
+    kv_cache_dtype, ...) and applies them on load only when the request NAMES that variant.
+    Loading without one fell through to defaults -- measured: 8192 context for a model whose
+    saved setting is 512000, which is the "context too short" failure.
+
+    Maps variant -> its saved settings dict. Read-only and best-effort: if the DB cannot be read
+    we return an empty dict and the caller behaves as before.
+    """
+    try:
+        import sqlite3
+
+        home = _studio_home()
+        if home is None:
+            return set()
+        db = Path(home) / "studio.db"
+        if not db.is_file():
+            return set()
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            row = con.execute(
+                "select value_json from app_settings where key = ?",
+                ("openai_api_auto_switch_overrides",)).fetchone()
+        finally:
+            con.close()
+        if not row:
+            return set()
+        overrides = json.loads(row[0]) or {}
+        prefix = repo_id + ":"
+        return {str(k)[len(prefix):]: (v or {}) for k, v in overrides.items()
+                if str(k).startswith(prefix)}
+    except Exception:  # health: allow BLE001
+        return {}
+
+
 def _pick_variant(root: str, key: str, repo_id: str) -> tuple:
     """``(quant, bytes, already_complete)``: a finished variant if there is one, else smallest.
 
@@ -810,6 +864,9 @@ def _pick_variant(root: str, key: str, repo_id: str) -> tuple:
     Smallest otherwise: these repos include a 27.8 GB Q8_0, and picking the biggest by default
     is how a "load" becomes an overnight download.
     """
+    saved = _saved_variants(repo_id)
+    last_used = _last_loaded_variant(repo_id)
+    on_disk = []
     best = None
     for v in _variants(root, key, repo_id):
         quant = str(v.get("quant") or "")
@@ -817,9 +874,37 @@ def _pick_variant(root: str, key: str, repo_id: str) -> tuple:
             continue
         size = int(v.get("download_size_bytes") or v.get("size_bytes") or 0)
         if _cached_path(root, key, repo_id, quant):
-            return quant, size, True
-        if best is None or (size and (not best[1] or size < best[1])):
+            on_disk.append((quant, size))
+        elif best is None or (size and (not best[1] or size < best[1])):
             best = (quant, size)
+    # Studio stores load settings PER VARIANT (key "<repo>:<variant>") and only applies them when
+    # the request names that variant. So a configured variant has to win over one that merely
+    # happens to be present, or the model loads with defaults (measured: 8192 context instead of
+    # the saved 512000 -- the "context was too short" failure -- and 211 s instead of 92 s).
+    if last_used:
+        for quant, size in on_disk:
+            if quant == last_used and quant in saved:
+                return quant, size, True
+    configured = [(q, s) for q, s in on_disk if q in saved]
+    if len(configured) == 1:
+        return configured[0][0], configured[0][1], True
+    if configured:
+        # Several configured variants: DO NOT pick by size of context. That rule would grab
+        # whichever variant the user saved the biggest number on -- which is how a stale 512k
+        # entry got loaded instead of the intended 256k one. Prefer the variant Hermes itself is
+        # configured for, then plain on-disk order (the smallest / first present), so an
+        # ambiguous choice costs the least VRAM instead of the most.
+        prov = _unsloth_provider() or {}
+        want = str(prov.get("model") or "")
+        for q, s in configured:
+            if want and want.endswith(":" + q):
+                return q, s, True
+        # Still ambiguous: take the smallest weights (least VRAM), matching how an absent
+        # download is chosen. Note on-disk order is NOT smallest -- it listed the 24.5 GB
+        # variant first here -- so this has to compare sizes rather than trust the order.
+        return min(configured, key=lambda item: item[1] or float("inf"))
+    if on_disk:
+        return on_disk[0][0], on_disk[0][1], True
     return (best[0], best[1], False) if best else ("", 0, False)
 
 
@@ -949,7 +1034,7 @@ def _wait_resident_download(root: str, key: str, model: str,
     return False
 
 
-def _load_worker(root: str, key: str, model: str, allow_start: bool, ctx_size: int,
+def _load_worker(root: str, key: str, model: str, allow_start: bool,
                  allow_download: bool = False) -> None:
     """Start the backend if needed, then load *model*. Runs off the request thread.
 
@@ -977,7 +1062,7 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool, ctx_size: i
             # and Studio's --api-only does not abort on an existing instance -- it silently
             # binds 8889 and Hermes never talks to it.
             if not _launcher().port_open(parsed.hostname or "127.0.0.1", port):
-                ok, err = _launcher().spawn_server(home, port, ctx_size)
+                ok, err = _launcher().spawn_server(home, port)
                 if not ok:
                     _set_busy(loading=False, phase="error", error=f"could not start: {err}")
                     return
@@ -1036,7 +1121,20 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool, ctx_size: i
             _set_busy(download={})
 
         _set_busy(phase="loading")
-        body = json.dumps({"model_path": model}).encode("utf-8")
+        # The Studio settings for a model are stored PER VARIANT (key "<repo>:<quant>"), and are
+        # applied only when the request names that variant. Loading with model_path alone fell
+        # through to defaults: measured 8192 context for a model saved at 512000 -- the "context
+        # was too short" failure -- and 211 s to load instead of 92 s.
+        #
+        # No plugin-side override of any value: the variant is named so Studio can find the
+        # user's own settings, and nothing else is supplied. A context under Hermes's 64k floor
+        # is reported afterwards rather than silently replaced.
+        load_body: dict = {"model_path": model, "use_saved_settings": True}
+        load_variant = _pick_variant(root, key, model)[0]
+        if load_variant:
+            load_body["gguf_variant"] = load_variant
+        _set_busy(target=model, load_variant=load_variant)
+        body = json.dumps(load_body).encode("utf-8")
         req = urllib.request.Request(
             f"{root}/api/inference/load", data=body, method="POST",
             headers={"Content-Type": "application/json", "Accept": "application/json"})
@@ -1064,7 +1162,22 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool, ctx_size: i
             _set_busy(loading=False, phase="error",
                       error="the load was accepted but the model never became resident")
             return
-        _set_busy(loading=False, phase="done", error="")
+        # Hermes refuses a model under 64k context, so a smaller saved setting is worth saying
+        # out loud instead of showing a green "loaded" and failing on the first turn.
+        loaded, _loading = _inference_state(root, key)
+        ctx = 0
+        if model in loaded:
+            status = _json(f"{root}/api/inference/status", key, 10.0) or {}
+            try:
+                ctx = int(status.get("context_length") or 0)
+            except Exception:  # health: allow BLE001
+                ctx = 0
+        warning = ""
+        if ctx and ctx < 64000:
+            warning = (f"loaded with {ctx} context from its saved settings — Hermes needs at "
+                       f"least 64000, so turns will fail. Raise the context for this model in "
+                       f"Studio.")
+        _set_busy(loading=False, phase="done", error="", warning=warning)
     except Exception as exc:  # health: allow BLE001
         _set_busy(loading=False, phase="error", error=f"{type(exc).__name__}: {exc}"[:200])
 
@@ -1137,9 +1250,8 @@ def load_model_route(payload: dict) -> Any:
 
     allow_start = _as_bool(payload.get("start"), bool(settings["autostart"]))
     allow_download = _as_bool(payload.get("download"), False)
-    ctx_size = _as_ctx_size(settings.get("ctx_size"))
     threading.Thread(target=_load_worker,
-                     args=(root, key, model, allow_start, ctx_size, allow_download),
+                     args=(root, key, model, allow_start, allow_download),
                      name="unsloth-load", daemon=True).start()
     return {"ok": True, "accepted": True, "target": model, "download": allow_download,
             # A resident model is not the test: a live backend with the WRONG model loaded

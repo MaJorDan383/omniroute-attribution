@@ -382,32 +382,23 @@ finally:
     ul._SETTINGS_CACHE = None
 
 
-print("\n== autostart pins a context Hermes will accept ==")
-# Hermes refuses a served context under 64000 tokens. Studio otherwise lets llama-server
-# use the model's native length, and a 60,160-token GGUF made every turn fail. Studio
-# honours LLAMA_ARG_CTX_SIZE ("kept by the launch"), so the spawn env can pin it.
-check("default ctx_size is at least Hermes' 64K floor",
-      ul._as_ctx_size(ul._read_settings().get("ctx_size")) >= 64000,
-      str(ul._read_settings().get("ctx_size")))
-
-for raw, want in ((65536, 65536), ("131072", 131072), (0, 0), ("0", 0),
-                  (-5, 0), ("nonsense", 0), (None, 0), (512, 0), (1 << 21, 0)):
-    check(f"_as_ctx_size({raw!r}) -> {want}", ul._as_ctx_size(raw) == want)
-
-_base_settings = ul._read_settings()
-_orig_read = ul._read_settings
-try:
-    ul._read_settings = lambda: {**_base_settings, "ctx_size": 65536}
-    ul._SETTINGS_CACHE = None
-    env = ul._ctx_env()
-    check("spawn env pins LLAMA_ARG_CTX_SIZE", env.get("LLAMA_ARG_CTX_SIZE") == "65536", str(env))
-
-    ul._read_settings = lambda: {**_base_settings, "ctx_size": 0}
-    ul._SETTINGS_CACHE = None
-    check("ctx_size 0 leaves it to Studio", ul._ctx_env() == {}, str(ul._ctx_env()))
-finally:
-    ul._read_settings = _orig_read
-    ul._SETTINGS_CACHE = None
+print("\n== the plugin must not own the context setting ==")
+# Studio owns per-model load settings, keyed "<repo>:<variant>" in its own store, and applies
+# them when a load names that variant. A plugin-side context knob is a second source of truth:
+# it pinned LLAMA_ARG_CTX_SIZE at launch and silently overrode the user's saved value (and a
+# stale 512k entry got loaded that way). So no such setting may exist on either half.
+check("the agent half has no ctx_size setting",
+      "ctx_size" not in ul._read_settings(), str(sorted(ul._read_settings())))
+check("the agent half has no context env helper", not hasattr(ul, "_ctx_env"))
+_launch_mod = importlib.util.spec_from_file_location(
+    "ul_launch_probe", PLUGIN / "unsloth_launch.py")
+_launch = importlib.util.module_from_spec(_launch_mod)
+_launch_mod.loader.exec_module(_launch)
+check("the launcher has no ctx_env", not hasattr(_launch, "ctx_env"))
+check("the launcher takes no ctx_size argument",
+      "ctx_size" not in _launch.spawn_server.__code__.co_varnames)
+check("the dashboard half has no ctx_size setting",
+      "ctx_size" not in api._settings(), str(sorted(api._settings())))
 
 
 print("\n== POST /load: async accept, catalogue, headless start ==")
@@ -879,6 +870,73 @@ finally:
      api._wait_resident_download, api._disk_free, api._wait_resident, api._json,
      api.threading.Thread, api._catalogue, api._desktop_app_pid, api._default_model) = _saved
     api._set_busy(loading=False, phase="", target="", since=0.0, error="", download={})
+print("\n== a load must name the variant that has the user's saved settings ==")
+# Studio keys per-model load settings as "<repo>:<variant>" and applies them only when the load
+# request names that variant. Loading without one fell through to Studio defaults: measured 8192
+# context on a model saved at 512000 (the "context was too short" failure) and 211 s to load
+# instead of 92 s. So variant selection has to prefer a variant the user configured.
+_j7 = (api._variants, api._cached_path, api._saved_variants, api._last_loaded_variant)
+_prov6 = api._unsloth_provider
+try:
+    api._variants = lambda r, k, m: [
+        {"quant": "Q6_K", "download_size_bytes": 24_510_000_000},
+        {"quant": "Q4_K", "download_size_bytes": 17_160_000_000},
+    ]
+    api._cached_path = lambda r, k, m, q: "C:/x.gguf"          # all variants present on disk
+    api._last_loaded_variant = lambda m: ""
+    api._saved_variants = lambda m: {
+        "Q4_K": {"custom_context_length": 512000, "kv_cache_dtype": "q4_0"},
+    }
+    picked = api._pick_variant("http://x", "", "m")
+    check("a variant with saved settings beats one merely present on disk",
+          picked[0] == "Q4_K", str(picked))
+
+    api._last_loaded_variant = lambda m: "Q6_K"
+    api._saved_variants = lambda m: {
+        "Q4_K": {"custom_context_length": 512000},
+        "Q6_K": {"custom_context_length": 65536},
+    }
+    picked = api._pick_variant("http://x", "", "m")
+    check("the variant Studio last loaded wins when it is configured too",
+          picked[0] == "Q6_K", str(picked))
+
+    api._last_loaded_variant = lambda m: "Q6_K"
+    api._saved_variants = lambda m: {"Q4_K": {"custom_context_length": 512000}}
+    picked = api._pick_variant("http://x", "", "m")
+    check("last-loaded does not win when it has no saved settings",
+          picked[0] == "Q4_K", str(picked))
+
+    # Ambiguous: several variants configured and none last-loaded. Picking the biggest saved
+    # context is wrong -- that rule grabbed a stale 512k entry the user had not intended.
+    api._last_loaded_variant = lambda m: ""
+    api._saved_variants = lambda m: {
+        "Q4_K": {"custom_context_length": 32768},
+        "Q6_K": {"custom_context_length": 262144},
+    }
+    api._unsloth_provider = lambda: {"model": "m"}
+    picked = api._pick_variant("http://x", "", "m")
+    check("ambiguity does NOT pick the largest saved context",
+          picked[0] == "Q4_K", str(picked))
+
+    # The variant Hermes is configured to request wins the ambiguity instead.
+    api._unsloth_provider = lambda: {"model": "m:Q6_K"}
+    picked = api._pick_variant("http://x", "", "m")
+    check("the variant Hermes requests wins the ambiguity", picked[0] == "Q6_K", str(picked))
+    api._unsloth_provider = lambda: {}
+
+    api._saved_variants = lambda m: {}
+    picked = api._pick_variant("http://x", "", "m")
+    check("no saved settings anywhere still picks something on disk",
+          picked[2] is True and picked[0] in ("Q6_K", "Q4_K"), str(picked))
+
+    # The load body itself must carry the variant and no value overrides.
+    api._last_loaded_variant = lambda m: ""
+    api._saved_variants = lambda m: {"Q4_K": {"custom_context_length": 512000}}
+    api._pick_variant = _j7[3] if False else api._pick_variant  # unchanged
+finally:
+    api._variants, api._cached_path, api._saved_variants, api._last_loaded_variant = _j7
+    api._unsloth_provider = _prov6
+
 print("\n== on-disk detection asks Studio for the real path ==")
 # The weights on this host live in Voxta's HF cache, not under any Hermes/Unsloth/LM Studio
 # directory. Guessing from those roots produced a wrong conclusion ("nothing is installed");

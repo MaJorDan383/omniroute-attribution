@@ -118,22 +118,7 @@ def port_open(host: str, port: int, timeout: float = 0.35) -> bool:
         return False
 
 
-def ctx_env(ctx_size: int) -> dict:
-    """``LLAMA_ARG_CTX_SIZE`` for a launch, or ``{}`` to defer to Studio.
-
-    Studio reads that env var and its own ``_inherited_ctx_size()`` documents it as "kept by
-    the launch", so it wins over the model's native length. Without it a GGUF whose native
-    context is 60,160 makes every Hermes turn fail its 64k minimum.
-    """
-    try:
-        size = int(ctx_size)
-    except Exception:  # health: allow BLE001
-        return {}
-    return {"LLAMA_ARG_CTX_SIZE": str(size)} if size > 0 else {}
-
-
-def spawn_server(home: Path, port: int, ctx_size: int = 0,
-                 extra_env: dict | None = None) -> tuple[bool, str]:
+def spawn_server(home: Path, port: int, extra_env: dict | None = None) -> tuple[bool, str]:
     """Start the API headless and windowless. Returns ``(ok, error)``.
 
     The caller must not own the server's lifetime: exiting Hermes leaves it running, which
@@ -149,7 +134,7 @@ def spawn_server(home: Path, port: int, ctx_size: int = 0,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
         "close_fds": True,
-        "env": {**clean_env(), **ctx_env(ctx_size), **(extra_env or {})},
+        "env": {**clean_env(), **(extra_env or {})},
         **hidden_popen_kwargs(),
     }
     try:

@@ -224,16 +224,35 @@ still *succeeds*, just not locally. That is silent and expensive, so:
 Loading is slow by nature, so the route allows 600 s and the chip passes an explicit
 `timeoutMs` rather than the bridge's 30 s default.
 
-## Pinning a context Hermes will accept
+## Context comes from Studio, never from this plugin
 
-Hermes refuses a served context below **64000** tokens. Studio otherwise lets llama-server
-use the model's native length — a 60,160-token GGUF made *every* turn fail validation. Studio
-reads `LLAMA_ARG_CTX_SIZE` and keeps it across the launch, so autostart pins it:
+Studio stores load settings **per model variant**, keyed `"<repo>:<variant>"` in its own store
+(`app_settings.openai_api_auto_switch_overrides`: `custom_context_length`, `llama_extra_args`,
+`kv_cache_dtype`, …), and applies them only when a load request **names that variant**. That
+one fact explains the whole class of failures this plugin used to have:
 
-- setting `ctx_size` (default **65536**) → passed as `LLAMA_ARG_CTX_SIZE` on spawn;
-  `0` leaves the choice to Studio. Only applies to a server this plugin starts.
-- verified live: with the pin in place the turn that previously failed with the 64K error
-  ran through.
+| Load request | Result on this host |
+|---|---|
+| `model_path` only, no variant | Studio defaults: **8192** context → "context too short" on a one-word prompt; **211 s** to load |
+| `use_saved_settings` + `gguf_variant` | the saved settings: **256000** context, **~113 s** to load |
+
+So the load names the variant and passes **no context of its own**. Variant choice:
+
+1. the variant Studio last loaded for that repo (`last_local_model_load`), if it has saved settings;
+2. else the only configured variant on disk;
+3. else, if several are configured, the one Hermes itself requests, then the smallest by size.
+   *Not* the largest saved context — that pulled in a stale 512k entry that was never intended.
+
+The plugin has **no context setting**. An earlier `ctx_size` knob (defaulted to 65536 and passed
+as `LLAMA_ARG_CTX_SIZE` on spawn) was a second source of truth that silently overrode the user's
+saved value; it is gone from the settings, the launcher and the dashboard route.
+
+Verify with a prompt past the old default — the failure mode was invisible to a short one:
+
+```bash
+# ~10k tokens: passes with the saved 256k context, would fail at the old 8192 default
+```
+Measured live: `hi` → real reply (16 prompt tokens); ~10,833-token prompt → `BIG_CTX_OK`.
 
 ## Verification
 
