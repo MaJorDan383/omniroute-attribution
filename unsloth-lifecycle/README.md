@@ -70,11 +70,17 @@ The desktop half adds one chip to `statusBar.right` — `Unsloth <model>`, `Unsl
 `Unsloth off`, or `Unsloth ?` when its backend is unreachable. Its menu shows the base URL,
 what is resident, whether the desktop app or this Hermes install owns the backend, and:
 
-- **Unload model** — frees VRAM immediately. This is the manual counterpart to
-  `unload_on_switch`: the automatic path only fires once a turn *has* run on another
-  provider, so the chip exists to free the memory at the moment you switch instead.
-  It leaves the server up, so the next Unsloth turn reloads weights rather than paying the
-  full cold start.
+- **Unload model** — frees VRAM immediately, **whichever model is resident and whoever
+  owns the backend** (this Hermes install or the Studio desktop app). No ownership gate:
+  the app's model is usually what is in there, since Studio keeps whatever was last
+  picked, and freeing it on demand is the whole point of the action. Ownership is
+  *disclosed* in the menu rather than used to block.
+  This is the manual counterpart to `unload_on_switch`: the automatic path only fires
+  once a turn *has* run on another provider, so the chip exists to free the memory at the
+  moment you switch instead. It leaves the server up, so the next Unsloth turn reloads
+  weights rather than paying the full cold start.
+  The **automatic** unload keeps its ownership guard untouched — an unprompted eviction
+  must not fight the desktop app.
 - **Unload when a turn uses another provider** — toggles `unload_on_switch`.
 
 It **refuses** (409, with the reason in the menu) while the Unsloth desktop app is running:
