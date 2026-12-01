@@ -285,12 +285,41 @@ check("status is shaped for the chip",
       {"ok", "server_up", "loaded", "model", "can_unload", "app_owned",
        "unload_on_switch"} <= set(st))
 
-# The app owning the backend must disable the action AND refuse the route.
+# The app owning the backend must NOT disable the action: unload is user-initiated and has to
+# free VRAM no matter who started the backend. Ownership is reported so the chip can say so.
 api._desktop_app_pid = lambda *a, **k: 4321
-st2 = api.status()
-check("app-owned hides the action", st2["app_owned"] is True and st2["can_unload"] is False)
-refusal = api.unload()
-check("unload refuses with 409 while the app owns it", getattr(refusal, "status_code", None) == 409)
+_posts = []
+_real_urlopen = getattr(api.urllib.request, "urlopen", None)
+
+
+class _Resp:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+api.urllib.request.urlopen = lambda req, timeout=None: (
+    _posts.append(req.full_url), _Resp())[1]
+try:
+    st2 = api.status()
+    check("app-owned still offers the action",
+          st2["app_owned"] is True and st2["can_unload"] is True,
+          f"app_owned={st2['app_owned']} can_unload={st2['can_unload']}")
+    res2 = api.unload()
+    body2 = res2 if isinstance(res2, dict) else {}
+    check("unload runs while the app owns it",
+          body2.get("ok") is True and body2.get("unloaded") == ["a/b-GGUF"],
+          str(body2)[:120])
+    check("unload reported the ownership it saw", body2.get("app_owned") is True)
+    check("unload hit Studio's inference route",
+          any("/api/inference/unload" in u for u in _posts), str(_posts[:2])[:120])
+finally:
+    if _real_urlopen is not None:
+        api.urllib.request.urlopen = _real_urlopen
 
 api._desktop_app_pid = lambda *a, **k: 0
 api._json = lambda url, key, timeout=2.5: (

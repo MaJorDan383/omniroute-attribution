@@ -363,7 +363,11 @@ function UnslothChip({ ctx }) {
             })
             : serverBusy.phase === 'error' && serverBusy.error
               ? jsx('div', { className: NOTE, children: serverBusy.error })
-              : null,
+              // A successful load can still be unusable: a saved context under 64000 fails
+              // every Hermes turn. Say it here rather than showing a green "loaded".
+              : serverBusy.warning
+                ? jsx('div', { className: NOTE, children: serverBusy.warning })
+                : null,
           // Starting the backend is not the same as serving: Studio answers
           // /v1/chat/completions with 404 while nothing is resident, so a turn silently
           // falls back to another provider. Say it plainly.
@@ -404,13 +408,16 @@ function UnslothChip({ ctx }) {
               busy ? 'Unloading…' : 'Unload model'
             ]
           }),
-          !state.app_owned && !up && state.ok !== false
+          !up && state.ok !== false
             ? jsx('div', { className: NOTE, children: 'The backend is stopped already — nothing is held.' })
             : null,
-          state.app_owned
+          // Ownership is disclosed, not used to block: unloading from here frees VRAM whoever
+          // started the backend. Worth saying out loud only because it can evict a model the
+          // desktop app is mid-conversation with.
+          state.app_owned && loaded.length
             ? jsx('div', {
               className: NOTE,
-              children: 'The desktop app owns this backend; unload from Studio so you do not interrupt it.'
+              children: 'This backend is owned by the desktop app — unloading here frees it anyway, and Studio will reload on demand.'
             })
             : null,
           canUnload && !busy

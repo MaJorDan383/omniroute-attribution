@@ -581,7 +581,12 @@ def status() -> dict:
         # the model there is the app's, not Hermes's.
         "app_pid": app_pid,
         "app_owned": bool(app_pid),
-        "can_unload": bool(up and loaded and not app_pid),
+        # Unload is offered whenever something is RESIDENT, whoever owns the backend. This is a
+        # deliberate, user-initiated action: the point is to free VRAM on demand, and the model
+        # in there is often the app's (Studio keeps whatever was last picked). Only the automatic
+        # unload on a provider switch stays gated -- see _schedule_unload in the agent half, which
+        # must not interrupt the app unprompted.
+        "can_unload": bool(up and loaded),
         "unload_on_switch": bool(settings["unload_on_switch"]),
         # What Hermes will actually request. The chip uses this to enable "Load" when the
         # resident model is a DIFFERENT one, which is the common case (Studio keeps whatever
@@ -602,15 +607,11 @@ def unload() -> Any:
     root = _api_root(str(settings["base_url"]))
     key = _api_key(str(settings["key_env"]))
 
-    # Fresh, never the display cache: this route destroys state, so the ownership
-    # check must reflect the world right now.
+    # Fresh, never the display cache: this route destroys state, so read ownership now -- but
+    # only to REPORT it. Unload is user-initiated and unconditional: the user asked to free VRAM
+    # no matter who owns the backend, and refusing merely because the desktop app happens to be
+    # running left the chip's main action dead in the normal configuration.
     app_pid = _desktop_app_pid(fresh=True)
-    if app_pid:
-        return JSONResponse(
-            status_code=409,
-            content={"ok": False, "app_owned": True,
-                     "error": "The Unsloth desktop app owns this backend — unload from Studio "
-                              "itself so you do not interrupt what it is doing."})
 
     health = _json(f"{root}/api/health", key)
     if not (isinstance(health, dict) and health.get("status") == "healthy"):
@@ -618,7 +619,8 @@ def unload() -> Any:
 
     models = _loaded_models(root, key)
     if not models:
-        return {"ok": True, "unloaded": [], "note": "nothing is loaded"}
+        return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
+                "note": "nothing is loaded"}
 
     unloaded: list[str] = []
     failed: list[dict] = []
@@ -643,7 +645,8 @@ def unload() -> Any:
     # A model listed in ``active_model`` but already gone fails to unload; that must not
     # mark the whole action failed when the resident one did free. Report honestly:
     # success if anything unloaded or nothing needed to.
-    return {"ok": bool(unloaded) or not failed, "unloaded": unloaded, "failed": failed}
+    return {"ok": bool(unloaded) or not failed, "unloaded": unloaded, "failed": failed,
+            "app_owned": bool(app_pid)}
 
 
 _TOGGLE_KEYS = ("unload_on_switch", "autostart")
