@@ -42,6 +42,9 @@ const BUSY_POLL_MS = 1000     // a load or a backend start is in flight
 const POLL_MS = 3000          // backend up: switch/unload notices land quickly
 const DOWN_POLL_MS = 2000     // backend down: notice a fresh launch within ~2 s
 const MAX_MENU_MODELS = 15
+// Sentinel for "free everything": a distinct truthy value, because busyUnload is what the
+// menu keys its spinners off and '' would read as idle.
+const ALL_TARGET = '*all*'
 const MENU_LABEL =
   'px-2 py-1 text-[0.6875rem] font-semibold uppercase tracking-wide text-muted-foreground'
 const NOTE = 'px-2 pb-1 text-xs text-muted-foreground'
@@ -120,7 +123,10 @@ function UnslothChip({ ctx }) {
   const up = Boolean(state.server_up)
   const loaded = state.loaded || []
   const model = loaded[0] || ''
-  const busy = busyUnload
+  // busyUnload holds the target being freed (a model id, or ALL_TARGET), so each row can
+  // show its own spinner instead of every row spinning at once.
+  const busy = Boolean(busyUnload)
+  const busyTarget = busyUnload || ''
   // The route returns as soon as it accepts the work, so progress is server-reported:
   // starting -> waiting -> loading -> done. Watching that is what lets the chip show a
   // truthful 'Starting Unsloth…' instead of a fake spinner on a request that already
@@ -137,15 +143,22 @@ function UnslothChip({ ctx }) {
   const needsLoad = !loaded.length || (Boolean(wantModel) && model !== wantModel)
   const onSwitch = state.unload_on_switch !== false
 
-  const unload = () => {
-    setBusy(true)
+  // One teardown for the whole backend, or just the row that asked.
+  const unload = (target) => {
+    setBusy(target || ALL_TARGET)
     setNotice('')
     ctx
       // The bridge's default request budget is 30 s, but a large GGUF teardown can run
       // for well over two minutes (Studio documents 160 s for a 600 GB model). Without
       // an explicit budget the chip would report a failure while the unload was still
       // progressing. Matches the server-side cap.
-      .rest('/unload', { method: 'POST', timeoutMs: 210000 })
+      .rest('/unload', {
+        method: 'POST',
+        // Targeting one model keeps a row's Unload from evicting the other
+        // tenants Studio may be holding.
+        body: target ? { model: target } : {},
+        timeoutMs: 210000
+      })
       .then((result) => {
         // A refusal can arrive either as a rejection or as a body with ok:false,
         // depending on the bridge. Treat both as a failure, or a refused unload
@@ -307,22 +320,42 @@ function UnslothChip({ ctx }) {
           jsx('div', { className: MENU_LABEL, children: 'Load a model' }),
           // The catalog, not a single guess: picking the model is the user's call, and the
           // backend is started headlessly (--api-only) so this works with the GUI closed.
-          ...(state.models || []).slice(0, MAX_MENU_MODELS).map((entry) =>
-            jsx(DropdownMenuItem, {
-              key: `load-${entry.id}`,
-              // Additive and safe even when the app owns the backend, so a stopped backend
-              // is not a reason to block it -- starting it is the point.
-              disabled: loadInFlight || busyUnload,
-              onSelect: () => load(entry.id, entry.local === false),
+          // One row per model, with its own action: a resident model offers Unload, anything
+          // else offers Load. That is stateful per row rather than one global pair of buttons,
+          // so freeing the model you are looking at is one click and never evicts the others.
+          ...(state.models || []).slice(0, MAX_MENU_MODELS).map((entry) => {
+            const isResident = Boolean(entry.resident)
+            const rowBusy = busyTarget === entry.id
+            const rowDisabled = loadInFlight || busy
+            const drop = entry.local === false
+            const verb = isResident
+              ? (rowBusy ? 'Unloading…' : 'Unload')
+              : drop
+                ? 'Load (downloads)'
+                : 'Load'
+            return jsx(DropdownMenuItem, {
+              key: `model-${entry.id}`,
+              disabled: rowDisabled,
+              onSelect: () => {
+                if (rowDisabled) return
+                if (isResident) unload(entry.id)
+                else load(entry.id, drop)
+              },
               children: [
                 jsx(Codicon, {
-                  name: entry.resident ? 'check' : 'play',
+                  name: rowBusy ? 'sync' : isResident ? 'debug-stop' : 'play',
+                  spinning: rowBusy,
                   className: 'mr-2 text-xs'
                 }),
-                shortModel(entry.id),
+                // The action comes first so the eye lands on what the row does, then the name.
+                jsx('span', { className: 'font-medium', children: verb }),
+                jsx('span', {
+                  className: 'ml-2 truncate text-muted-foreground',
+                  children: shortModel(entry.id)
+                }),
                 // Weights absent: clicking is honest about it (the route answers 409 with the
                 // explanation) rather than appearing to load and hanging.
-                entry.local === false
+                drop && !isResident
                   ? jsx('span', {
                     className: 'ml-2 text-[0.6875rem] text-muted-foreground',
                     children: 'not on disk'
@@ -336,7 +369,7 @@ function UnslothChip({ ctx }) {
                   : null
               ]
             })
-          ),
+          }),
           (state.models || []).length > MAX_MENU_MODELS
             ? jsx('div', {
               className: NOTE,
@@ -394,22 +427,40 @@ function UnslothChip({ ctx }) {
                       children: `Resident model is not the one Hermes requests${wantModel ? ` (${shortModel(wantModel)})` : ''}.`
                     })
                     : null,
-          jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'Free VRAM now' }),
-          jsx(DropdownMenuItem, {
-            disabled: busy || !canUnload,
-            onSelect: () => unload(),
-            children: [
-              jsx(Codicon, {
-                name: busy ? 'sync' : 'debug-stop',
-                spinning: Boolean(busy),
-                className: 'mr-2 text-xs'
-              }),
-              busy ? 'Unloading…' : 'Unload model'
-            ]
-          }),
+          // The load/unload actions now live on each row above, so the only global action left
+          // is freeing everything at once -- kept because a resident model that is NOT in the
+          // configured model list would otherwise have no row to unload it from.
+          loaded.length > 1
+            ? jsx(DropdownMenuItem, {
+              disabled: busy,
+              onSelect: () => {
+                if (!busy) unload()
+              },
+              children: [
+                jsx(Codicon, {
+                  name: busyTarget === ALL_TARGET ? 'sync' : 'debug-stop',
+                  spinning: busyTarget === ALL_TARGET,
+                  className: 'mr-2 text-xs'
+                }),
+                busyTarget === ALL_TARGET
+                  ? 'Unloading all…'
+                  : `Unload all ${loaded.length} resident`
+              ]
+            })
+            : null,
           !up && state.ok !== false
             ? jsx('div', { className: NOTE, children: 'The backend is stopped already — nothing is held.' })
+            : null,
+          // A resident model missing from the catalog has no row to act on. Say so instead of
+          // leaving it invisible: that was the dead end that made a global unload necessary.
+          up && loaded.filter((m) => !((state.models || []).some((e) => e.id === m))).length
+            ? jsx('div', {
+              className: NOTE,
+              children: `Resident but not in the model list: ${loaded
+                .filter((m) => !((state.models || []).some((e) => e.id === m)))
+                .map(shortModel)
+                .join(', ')}`
+            })
             : null,
           // Ownership is disclosed, not used to block: unloading from here frees VRAM whoever
           // started the backend. Worth saying out loud only because it can evict a model the
@@ -421,7 +472,7 @@ function UnslothChip({ ctx }) {
             })
             : null,
           canUnload && !busy
-            ? jsx('div', { className: NOTE, children: 'Frees the model but leaves the server up, so the next turn only reloads weights.' })
+            ? jsx('div', { className: NOTE, children: 'Unload frees the weights but leaves the server up, so the next turn only reloads them.' })
             : null,
           notice ? jsx('div', { className: NOTE, children: notice }) : null,
           jsx(DropdownMenuSeparator, {}),

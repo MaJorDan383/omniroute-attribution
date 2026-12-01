@@ -328,6 +328,52 @@ noop = api.unload()
 check("unload with nothing resident is a clean no-op",
       noop.get("ok") is True and noop.get("unloaded") == [])
 
+# Per-model unload: the chip puts Unload on each row, so the route must free only that model.
+_j8 = (api._json, api._desktop_app_pid, api.urllib.request.urlopen)
+_hits = []
+
+
+class _R:
+    status = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+api._desktop_app_pid = lambda *a, **k: 0
+api._json = lambda url, key, timeout=2.5: (
+    {"status": "healthy"} if url.endswith("/api/health")
+    else {"loaded": ["a/b-GGUF", "c/d-GGUF"], "active_model": "a/b-GGUF"})
+api.urllib.request.urlopen = lambda req, timeout=None: (
+    _hits.append(json.loads(req.data.decode()) if req.data else {}), _R())[1]
+try:
+    res = api.unload(api._UnloadBody(model="c/d-GGUF"))
+    check("a targeted unload frees only the named model",
+          res.get("unloaded") == ["c/d-GGUF"], str(res))
+    check("the targeted unload sent a single unload request", _hits == [{"model_path": "c/d-GGUF"}],
+          str(_hits))
+
+    _hits.clear()
+    res2 = api.unload(api._UnloadBody(model="not/resident-GGUF"))
+    check("unloading a non-resident model is a clean no-op",
+          res2.get("ok") is True and res2.get("unloaded") == [] and not _hits, str(res2))
+
+    _hits.clear()
+    res3 = api.unload(api._UnloadBody())
+    check("an empty body still frees everything",
+          sorted(res3.get("unloaded") or []) == ["a/b-GGUF", "c/d-GGUF"], str(res3))
+    check("the empty body issued an unload per resident model", len(_hits) == 2, str(_hits))
+
+    _hits.clear()
+    res4 = api.unload(None)
+    check("no body at all is still accepted (older callers)",
+          sorted(res4.get("unloaded") or []) == ["a/b-GGUF", "c/d-GGUF"], str(res4))
+finally:
+    api._json, api._desktop_app_pid, api.urllib.request.urlopen = _j8
+
 check("bad settings payload is a 400, not a 500",
       getattr(api.settings_write({}), "status_code", None) == 400)
 

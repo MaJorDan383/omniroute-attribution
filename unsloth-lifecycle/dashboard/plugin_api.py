@@ -35,6 +35,7 @@ from typing import Any
 
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 router = APIRouter()
 
@@ -601,8 +602,20 @@ def status() -> dict:
     }
 
 
+class _UnloadBody(BaseModel):
+    """Optional ``{"model": "<catalog id>"}``.
+
+    The chip puts Load/Unload on each row of the model list, so a row must be able to free
+    THAT model. A body-less POST still unloads everything, which is what the older callers
+    and the curl recipe do.
+    """
+
+    model: str = ""
+
+
 @router.post("/unload")
-def unload() -> Any:
+def unload(body: _UnloadBody | None = None) -> Any:
+    """Free VRAM for one named model, or for everything resident when no model is given."""
     settings = _settings()
     root = _api_root(str(settings["base_url"]))
     key = _api_key(str(settings["key_env"]))
@@ -618,6 +631,14 @@ def unload() -> Any:
         return {"ok": True, "unloaded": [], "note": "backend is not running"}
 
     models = _loaded_models(root, key)
+    wanted = str((body.model if body else "") or "").strip()
+    if wanted:
+        if wanted not in models:
+            # Not a failure: the row's Load/Unload is stateful and can race a poll, so a model
+            # that is already gone is exactly the requested end state.
+            return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
+                    "note": f"{wanted} is not resident"}
+        models = [wanted]
     if not models:
         return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
                 "note": "nothing is loaded"}
