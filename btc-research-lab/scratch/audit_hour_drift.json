@@ -1,0 +1,41 @@
+{
+ "ok": false,
+ "findings": [
+  {
+   "area": "validation",
+   "severity": "high",
+   "about": "the regression suite fails",
+   "detail": "surface:axes-cover-every-family"
+  }
+ ],
+ "compile": true,
+ "tick": {
+  "ok": true,
+  "why": ""
+ },
+ "reports": {
+  "checked": [
+   "inventory",
+   "board",
+   "inventory (delivered)"
+  ],
+  "problems": []
+ },
+ "tests": {
+  "ok": false,
+  "passed": 3103,
+  "failures": [
+   "surface:axes-cover-every-family"
+  ],
+  "tail": [
+   "  ok   leverage:clamped-25",
+   "  ok   leverage:clamped-100",
+   "1 failure(s): surface:axes-cover-every-family"
+  ]
+ },
+ "gate": {
+  "ok": true,
+  "running_ok": true,
+  "disk_ok": true
+ }
+}

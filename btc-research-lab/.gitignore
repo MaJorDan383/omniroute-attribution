@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+data/*.csv
+data/watch_state.json
+data/loop_state.json
+data/loop_needs_idea.json
+data/selfdev_log.jsonl
+data/selfdev_baseline.json
+build/
+runs/
+data/copytrade*.json

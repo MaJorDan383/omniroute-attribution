@@ -1,0 +1,93 @@
+//@version=6
+// VisionLab premise executor: tests a chart read's *pattern* (filters) and its
+// ATR-normalised geometry across every historical instance, so a single vision
+// hypothesis gets a sample instead of n = 1.
+strategy("VisionPremise", overlay=true, initial_capital=1000, default_qty_type=strategy.cash, default_qty_value=1000, margin_long=1, margin_short=1, commission_type=strategy.commission.percent, commission_value=0.05, slippage=0, pyramiding=0)
+
+// ---------- plan geometry ----------
+dirIn     = input.int(1, "Direction", options=[1, -1])
+entryAtr  = input.float(0.25, "Entry offset from close (ATR)", step=0.05)
+stopAtr   = input.float(2.2, "Stop distance (ATR)", step=0.05)
+tp1Atr    = input.float(2.1, "TP1 distance (ATR)", step=0.05)
+tp2Atr    = input.float(4.3, "TP2 distance (ATR)", step=0.05)
+tp3Atr    = input.float(6.5, "TP3 distance (ATR)", step=0.05)
+tp1Pct    = input.int(50, "TP1 exit %", minval=0, maxval=100)
+tp2Pct    = input.int(30, "TP2 exit %", minval=0, maxval=100)
+atrLen    = input.int(14, "ATR length")
+limitBars = input.int(12, "Limit order valid bars", minval=1)
+maxBars   = input.int(96, "Time stop (bars)", minval=1)
+
+// ---------- premise filters ----------
+useFilters       = input.int(1, "Apply premise filters (1=on, 0=off)", minval=0, maxval=1)
+rsiLen           = input.int(14, "RSI length")
+rsiLo            = input.float(45, "RSI >=")
+rsiHi            = input.float(70, "RSI <=")
+emaFastLen       = input.int(20, "EMA fast")
+emaMidLen        = input.int(50, "EMA mid")
+emaSlowLen       = input.int(200, "EMA slow")
+requireAboveFast = input.int(1, "Close above EMA fast (1=on, 0=off)", minval=0, maxval=1)
+requireAboveMid  = input.int(1, "Close above EMA mid (1=on, 0=off)", minval=0, maxval=1)
+requireBelowSlow = input.int(1, "Close below EMA slow (1=on, 0=off)", minval=0, maxval=1)
+distSlowMaxPct   = input.float(3.0, "Max |distance| to EMA slow %")
+rangeN           = input.int(24, "Range window (bars)")
+posLo            = input.float(0.35, "Range position >=")
+posHi            = input.float(0.60, "Range position <=")
+
+trVal    = math.max(high - low, math.max(math.abs(high - nz(close[1], close)), math.abs(low - nz(close[1], close))))
+atr      = ta.rma(trVal, atrLen)
+rsiV     = ta.rsi(close, rsiLen)
+eF       = ta.ema(close, emaFastLen)
+eM       = ta.ema(close, emaMidLen)
+eS       = ta.ema(close, emaSlowLen)
+rangeHi  = ta.highest(high, rangeN)
+rangeLo  = ta.lowest(low, rangeN)
+rangePos = rangeHi > rangeLo ? (close - rangeLo) / (rangeHi - rangeLo) : 0.5
+distSlow = math.abs(close - eS) / eS * 100
+
+premise = useFilters == 0 or (rsiV >= rsiLo and rsiV <= rsiHi and (requireAboveFast == 0 or close > eF) and (requireAboveMid == 0 or close > eM) and (requireBelowSlow == 0 or close < eS) and distSlow <= distSlowMaxPct and rangePos >= posLo and rangePos <= posHi)
+
+entryPx = close - dirIn * entryAtr * atr
+
+var int sigBar = na
+var float armedPx = na
+canArm = premise and strategy.position_size == 0 and na(sigBar)
+if canArm
+    sigBar  := bar_index
+    armedPx := entryPx
+    if dirIn == 1
+        strategy.entry("E", strategy.long, limit=entryPx)
+    else
+        strategy.entry("E", strategy.short, limit=entryPx)
+
+if strategy.position_size == 0 and not na(sigBar) and bar_index - sigBar > limitBars
+    strategy.cancel("E")
+    sigBar  := na
+    armedPx := na
+
+// ---------- exits ----------
+var float entryAt    = na
+var float atrAtEntry = na
+var int   entryBar   = na
+if strategy.position_size != 0
+    sigBar  := na
+    armedPx := na
+    if strategy.position_size[1] == 0
+        entryAt    := strategy.position_avg_price
+        atrAtEntry := atr
+        entryBar   := bar_index
+else
+    entryAt    := na
+    atrAtEntry := na
+    entryBar   := na
+
+if strategy.position_size != 0 and not na(atrAtEntry)
+    isLong    = strategy.position_size > 0
+    stopLevel = isLong ? entryAt - stopAtr * atrAtEntry : entryAt + stopAtr * atrAtEntry
+    tp1Level  = isLong ? entryAt + tp1Atr * atrAtEntry  : entryAt - tp1Atr * atrAtEntry
+    tp2Level  = isLong ? entryAt + tp2Atr * atrAtEntry  : entryAt - tp2Atr * atrAtEntry
+    tp3Level  = isLong ? entryAt + tp3Atr * atrAtEntry  : entryAt - tp3Atr * atrAtEntry
+    strategy.exit("TP1", "E", qty_percent=tp1Pct, limit=tp1Level, stop=stopLevel)
+    strategy.exit("TP2", "E", qty_percent=tp2Pct, limit=tp2Level, stop=stopLevel)
+    strategy.exit("TP3", "E", limit=tp3Level, stop=stopLevel)
+    if not na(entryBar) and bar_index - entryBar >= maxBars
+        strategy.close_all(comment="TimeStop")

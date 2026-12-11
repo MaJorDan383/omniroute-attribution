@@ -1,0 +1,44 @@
+30m bars 96028 folds [(0, 16004), (16004, 32008), (32008, 48012), (48012, 64016), (64016, 80020), (80020, 96028)]
+30m/off      n= 818 avg_net_r=+0.0460 net%=  +22.4 $/trade=+0.274 folds=5/6 foldR=+0.03 +0.15 +0.11 -0.11 +0.06 +0.06
+             sweep={'why': 'the 6/6 is a property of the cut, not the edge: median worst fold -0.086R/trade over 6 phases, all-positive in 0/6 (needs 4)'}
+             luck={'folds_positive': 0, 'folds_total': 6, 'kept_r': -0.312, 'removed': 41, 'shaky': True, 'why': "holds 0 of 6 stretches without each one's best trades"}
+             fwd ={'why': 'out-of-sample +0.042R over 509 trades in 3/4 slices; latest slice +0.011R over 127 trades', 'positive_slices': 3, 'slice_count': 4, 'avg_r': 0.042, 'oos_r': 0.042, 'last_slice_r': 0.011, 'retained': 0.264}
+             sel ={'passes': False, 'grade': 'selection-explains-it', 'why': 'beats the best-of-40 threshold with probability 0.04 (needs 0.95)'}
+30m/aligned  n= 593 avg_net_r=-0.0072 net%=  -11.8 $/trade=-0.200 folds=3/6 foldR=-0.22 +0.16 +0.10 -0.06 +0.03 -0.01
+             sweep={'why': 'the 6/6 is a property of the cut, not the edge: median worst fold -0.195R/trade over 6 phases, all-positive in 0/6 (needs 4)'}
+             luck={'folds_positive': 0, 'folds_total': 6, 'kept_r': -0.3, 'removed': 29, 'shaky': True, 'why': "holds 0 of 6 stretches without each one's best trades"}
+             fwd ={'why': 'out-of-sample +0.039R over 354 trades in 2/4 slices; latest slice -0.091R over 94 trades', 'positive_slices': 2, 'slice_count': 4, 'avg_r': 0.039, 'oos_r': 0.039, 'last_slice_r': -0.091, 'retained': -2.311}
+             sel ={'passes': False, 'grade': 'selection-explains-it', 'why': 'beats the best-of-40 threshold with probability 0.01 (needs 0.95)'}
+30m/counter  n= 603 avg_net_r=+0.0539 net%=  +21.7 $/trade=+0.360 folds=5/6 foldR=+0.13 +0.09 +0.15 -0.08 +0.03 +0.04
+             sweep={'why': 'the 6/6 is a property of the cut, not the edge: median worst fold -0.077R/trade over 6 phases, all-positive in 0/6 (needs 4)'}
+             luck={'folds_positive': 0, 'folds_total': 6, 'kept_r': -0.292, 'removed': 31, 'shaky': True, 'why': "holds 0 of 6 stretches without each one's best trades"}
+             fwd ={'why': 'out-of-sample +0.028R over 378 trades in 3/4 slices; latest slice +0.049R over 91 trades', 'positive_slices': 3, 'slice_count': 4, 'avg_r': 0.028, 'oos_r': 0.028, 'last_slice_r': 0.049, 'retained': 1.781}
+             sel ={'passes': False, 'grade': 'selection-explains-it', 'why': 'beats the best-of-40 threshold with probability 0.04 (needs 0.95)'}
+30m/neutral  n= 338 avg_net_r=+0.1641 net%=  +62.4 $/trade=+1.847 folds=6/6 foldR=+0.04 +0.20 +0.21 +0.25 +0.26 +0.06
+             sweep={'why': 'holds its worst fold above zero in the median phase and is all-fold positive in 4/6 phases'}
+             luck={'folds_positive': 0, 'folds_total': 6, 'kept_r': -0.205, 'removed': 17, 'shaky': True, 'why': "holds 0 of 6 stretches without each one's best trades"}
+             fwd ={'why': 'out-of-sample +0.195R over 196 trades in 4/4 slices; latest slice +0.049R over 56 trades', 'positive_slices': 4, 'slice_count': 4, 'avg_r': 0.195, 'oos_r': 0.195, 'last_slice_r': 0.049, 'retained': 0.252}
+             sel ={'passes': False, 'grade': 'selection-explains-it', 'why': 'beats the best-of-40 threshold with probability 0.20 (needs 0.95)'}
+
+--- ETHUSDT 38398 bars
+ETH/off      n= 309 avg_net_r=+0.1251 net%=  +38.8 $/trade=+1.256 folds=4/6 foldR=+0.10 -0.13 +0.61 +0.24 +0.08 -0.00
+             sweep={'why': 'the 6/6 is a property of the cut, not the edge: median worst fold -0.114R/trade over 6 phases, all-positive in 0/6 (needs 4)'}
+             luck={'folds_positive': 1, 'folds_total': 6, 'kept_r': -0.231, 'removed': 16, 'shaky': True, 'why': "holds 1 of 6 stretches without each one's best trades"}
+             fwd ={'why': 'out-of-sample +0.125R over 181 trades in 3/4 slices; latest slice +0.051R over 52 trades', 'positive_slices': 3, 'slice_count': 4, 'avg_r': 0.125, 'oos_r': 0.125, 'last_slice_r': 0.051, 'retained': 0.409}
+             sel ={'passes': False, 'grade': 'selection-explains-it', 'why': 'beats the best-of-40 threshold with probability 0.11 (needs 0.95)'}
+ETH/neutral  n= 142 avg_net_r=-0.0291 net%=   -5.3 $/trade=-0.374 folds=2/6 foldR=+0.29 -0.36 +0.71 -0.01 -0.40 -0.27
+             sweep={'why': 'the 6/6 is a property of the cut, not the edge: median worst fold -0.434R/trade over 6 phases, all-positive in 0/6 (needs 4)'}
+             luck={'folds_positive': 1, 'folds_total': 6, 'kept_r': -0.263, 'removed': 8, 'shaky': True, 'why': "holds 1 of 6 stretches without each one's best trades"}
+             fwd ={'why': 'out-of-sample -0.057R over 68 trades in 1/4 slices; latest slice -0.213R over 22 trades', 'positive_slices': 1, 'slice_count': 4, 'avg_r': -0.057, 'oos_r': -0.057, 'last_slice_r': -0.213, 'retained': 3.718}
+             sel ={'passes': False, 'grade': 'selection-explains-it', 'why': 'beats the best-of-40 threshold with probability 0.01 (needs 0.95)'}
+--- SOLUSDT 38398 bars
+SOL/off      n= 326 avg_net_r=+0.0426 net%=   +8.9 $/trade=+0.274 folds=4/6 foldR=+0.06 -0.07 +0.05 +0.07 -0.03 +0.18
+             sweep={'why': 'the 6/6 is a property of the cut, not the edge: median worst fold -0.091R/trade over 6 phases, all-positive in 0/6 (needs 4)'}
+             luck={'folds_positive': 0, 'folds_total': 6, 'kept_r': -0.271, 'removed': 17, 'shaky': True, 'why': "holds 0 of 6 stretches without each one's best trades"}
+             fwd ={'why': 'out-of-sample +0.075R over 190 trades in 3/4 slices; latest slice +0.328R over 46 trades', 'positive_slices': 3, 'slice_count': 4, 'avg_r': 0.075, 'oos_r': 0.075, 'last_slice_r': 0.328, 'retained': 4.397}
+             sel ={'passes': False, 'grade': 'selection-explains-it', 'why': 'beats the best-of-40 threshold with probability 0.03 (needs 0.95)'}
+SOL/neutral  n= 156 avg_net_r=-0.0468 net%=   -8.2 $/trade=-0.525 folds=2/6 foldR=+0.62 -0.34 +0.14 -0.16 -0.17 -0.23
+             sweep={'why': 'the 6/6 is a property of the cut, not the edge: median worst fold -0.346R/trade over 6 phases, all-positive in 0/6 (needs 4)'}
+             luck={'folds_positive': 2, 'folds_total': 6, 'kept_r': -0.21, 'removed': 7, 'shaky': True, 'why': "holds 2 of 6 stretches without each one's best trades"}
+             fwd ={'why': 'out-of-sample -0.131R over 96 trades in 2/4 slices; latest slice -0.186R over 22 trades', 'positive_slices': 2, 'slice_count': 4, 'avg_r': -0.131, 'oos_r': -0.131, 'last_slice_r': -0.186, 'retained': 1.423}
+             sel ={'passes': False, 'grade': 'selection-explains-it', 'why': 'beats the best-of-40 threshold with probability 0.01 (needs 0.95)'}

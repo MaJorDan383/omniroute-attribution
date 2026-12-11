@@ -1,0 +1,45 @@
+=== frame 15 (192332 bars, 15)
+  240/off   n= 1452 win= 33.0% avgR=+0.136 net%= +177.5 $pt=+1.222 /week=5.08 stretches=6/6 per-trade:$+2.88 $+1.27 $+1.06 $+2.15 $+0.30 $+0.10
+  240/aligned n=  943 win= 32.1% avgR=+0.124 net%=  +67.9 $pt=+0.720 /week=3.30 stretches=4/6 per-trade:$-0.53 $+0.38 $+1.58 $+3.13 $-1.03 $+0.89
+  240/counter n=  948 win= 32.0% avgR=+0.088 net%=  +32.2 $pt=+0.339 /week=3.32 stretches=3/6 per-trade:$+4.01 $+1.72 $-0.88 $+0.72 $-1.31 $-1.90
+  240/neutral n=  366 win= 35.5% avgR=+0.151 net%=  +41.8 $pt=+1.142 /week=1.28 stretches=5/6 per-trade:$+1.46 $+1.52 $+2.26 $+3.76 $+1.19 $-3.23
+  D/off     n= 1452 win= 33.0% avgR=+0.136 net%= +177.5 $pt=+1.222 /week=5.08 stretches=6/6 per-trade:$+2.88 $+1.27 $+1.06 $+2.15 $+0.30 $+0.10
+  D/aligned n=  826 win= 31.6% avgR=+0.184 net%= +140.3 $pt=+1.698 /week=2.94 stretches=4/6 per-trade:$+3.22 $-0.62 $+3.40 $+3.53 $-2.68 $+4.11
+  D/counter n=  828 win= 31.0% avgR=+0.093 net%=  +32.8 $pt=+0.396 /week=2.95 stretches=4/6 per-trade:$+1.98 $+3.06 $-1.09 $+1.39 $+1.25 $-3.47
+  D/neutral n=  138 win= 37.7% avgR=+0.192 net%=  +21.6 $pt=+1.567 /week=0.50 stretches=5/6 per-trade:$+0.61 $-1.56 $+5.28 $+1.13 $+4.93 $+1.14
+=== frame 30 (96028 bars, 30)
+  240/off   n=  818 win= 28.5% avgR=+0.080 net%=  +22.4 $pt=+0.274 /week=2.86 stretches=5/6 per-trade:$+0.19 $+1.45 $+0.72 $-1.39 $+0.49 $+0.37
+  240/aligned n=  593 win= 28.5% avgR=+0.029 net%=  -11.8 $pt=-0.200 /week=2.09 stretches=3/6 per-trade:$-1.97 $+1.15 $+0.70 $-0.62 $+0.14 $-0.28
+  240/counter n=  603 win= 28.2% avgR=+0.086 net%=  +21.7 $pt=+0.360 /week=2.13 stretches=5/6 per-trade:$+1.27 $+0.85 $+1.12 $-1.12 $+0.21 $+0.18
+  240/neutral n=  338 win= 32.5% avgR=+0.199 net%=  +62.4 $pt=+1.847 /week=1.18 stretches=6/6 per-trade:$+0.27 $+2.04 $+2.10 $+3.06 $+3.61 $+0.52
+  D/off     n=  818 win= 28.5% avgR=+0.080 net%=  +22.4 $pt=+0.274 /week=2.86 stretches=5/6 per-trade:$+0.19 $+1.45 $+0.72 $-1.39 $+0.49 $+0.37
+  D/aligned n=  489 win= 26.2% avgR=+0.114 net%=  +25.0 $pt=+0.512 /week=1.74 stretches=4/6 per-trade:$+0.78 $+1.55 $+2.33 $-1.31 $-2.34 $+2.30
+  D/counter n=  479 win= 28.6% avgR=+0.022 net%=   -8.9 $pt=-0.187 /week=1.71 stretches=3/6 per-trade:$+0.05 $+2.35 $-2.07 $-0.72 $+1.67 $-2.36
+  D/neutral n=   90 win= 31.1% avgR=+0.265 net%=  +20.8 $pt=+2.309 /week=0.32 stretches=5/6 per-trade:$+1.12 $+17.68 $+2.57 $-5.49 $+5.06 $+1.86
+=== frame 60 (36081 bars, 60)
+  240/off   n=  292 win= 34.9% avgR=+0.378 net%= +141.3 $pt=+4.840 /week=1.36 stretches=5/6 per-trade:$+7.07 $+6.51 $+8.36 $-2.32 $+4.85 $+3.60
+  240/aligned n=  248 win= 36.3% avgR=+0.316 net%=  +86.8 $pt=+3.500 /week=1.16 stretches=5/6 per-trade:$+6.00 $+5.41 $+4.83 $-2.38 $+5.20 $+1.99
+  240/counter n=  217 win= 31.3% avgR=+0.356 net%=  +83.0 $pt=+3.827 /week=1.01 stretches=5/6 per-trade:$+9.76 $+6.72 $+5.70 $-1.29 $+0.31 $+2.47
+  240/neutral n=  203 win= 36.0% avgR=+0.403 net%=  +96.0 $pt=+4.731 /week=0.95 stretches=5/6 per-trade:$+10.44 $+6.16 $+6.76 $-1.75 $+1.14 $+5.17
+  D/off     n=  292 win= 34.9% avgR=+0.378 net%= +141.3 $pt=+4.840 /week=1.36 stretches=5/6 per-trade:$+7.07 $+6.51 $+8.36 $-2.32 $+4.85 $+3.60
+  D/aligned n=  174 win= 33.3% avgR=+0.438 net%=  +81.6 $pt=+4.691 /week=0.82 stretches=4/6 per-trade:$+5.62 $+15.25 $+2.92 $-2.40 $-0.80 $+7.54
+  D/counter n=  170 win= 34.1% avgR=+0.240 net%=  +37.7 $pt=+2.218 /week=0.81 stretches=3/6 per-trade:$+11.47 $-2.21 $+6.71 $-2.14 $+3.91 $-4.32
+  D/neutral n=   48 win= 39.6% avgR=+0.700 net%=  +33.5 $pt=+6.983 /week=0.23 stretches=4/6 per-trade:$+26.61 $+5.91 $-1.96 $+7.47 $-3.00 $+5.75
+=== frame 120 (24041 bars, 120)
+  240/off   n=  218 win= 31.2% avgR=+0.138 net%=  +22.1 $pt=+1.012 /week=0.78 stretches=4/6 per-trade:$+1.98 $+8.27 $+0.78 $-0.86 $-2.31 $+1.42
+  240/aligned n=  221 win= 29.9% avgR=+0.155 net%=  +28.2 $pt=+1.277 /week=0.79 stretches=4/6 per-trade:$+0.45 $+7.34 $+2.34 $-1.72 $-2.37 $+5.10
+  240/counter n=  150 win= 29.3% avgR=+0.034 net%=   +1.4 $pt=+0.094 /week=0.53 stretches=3/6 per-trade:$+4.63 $+3.02 $-2.95 $-1.64 $-3.25 $+2.49
+  240/neutral n=  172 win= 29.7% avgR=+0.146 net%=  +21.3 $pt=+1.236 /week=0.62 stretches=3/6 per-trade:$+3.15 $+3.18 $-0.41 $-0.40 $-1.22 $+4.73
+  D/off     n=  218 win= 31.2% avgR=+0.138 net%=  +22.1 $pt=+1.012 /week=0.78 stretches=4/6 per-trade:$+1.98 $+8.27 $+0.78 $-0.86 $-2.31 $+1.42
+  D/aligned n=  135 win= 28.9% avgR=+0.273 net%=  +33.7 $pt=+2.497 /week=0.48 stretches=4/6 per-trade:$+1.92 $+8.12 $+3.73 $-1.99 $-3.45 $+9.15
+  D/counter n=  145 win= 30.3% avgR=+0.177 net%=  +21.8 $pt=+1.507 /week=0.52 stretches=3/6 per-trade:$+2.59 $+12.08 $-0.37 $+0.00 $-1.75 $-0.25
+  D/neutral n=   50 win= 40.0% avgR=+0.574 net%=  +27.9 $pt=+5.585 /week=0.19 stretches=4/6 per-trade:$+14.35 $+23.57 $+12.12 $-2.31 $-2.60 $+3.01
+=== frame 240 (12019 bars, 240)
+  240/off   n=    0 win=  0.0% avgR=+0.000 net%=   +0.0 $pt=+0.000 /week=0.00 stretches=0/6 per-trade:$+0.00 $+0.00 $+0.00 $+0.00 $+0.00 $+0.00
+  240/aligned n=    0 win=  0.0% avgR=+0.000 net%=   +0.0 $pt=+0.000 /week=0.00 stretches=0/6 per-trade:$+0.00 $+0.00 $+0.00 $+0.00 $+0.00 $+0.00
+  240/counter n=    0 win=  0.0% avgR=+0.000 net%=   +0.0 $pt=+0.000 /week=0.00 stretches=0/6 per-trade:$+0.00 $+0.00 $+0.00 $+0.00 $+0.00 $+0.00
+  240/neutral n=    0 win=  0.0% avgR=+0.000 net%=   +0.0 $pt=+0.000 /week=0.00 stretches=0/6 per-trade:$+0.00 $+0.00 $+0.00 $+0.00 $+0.00 $+0.00
+  D/off     n=   79 win= 39.2% avgR=+0.607 net%=  +51.9 $pt=+6.575 /week=0.28 stretches=5/6 per-trade:$+5.37 $+9.26 $+6.86 $+1.04 $-1.64 $+30.61
+  D/aligned n=   67 win= 32.8% avgR=+0.505 net%=  +33.1 $pt=+4.936 /week=0.24 stretches=3/6 per-trade:$-0.08 $+10.98 $+6.75 $-0.51 $-3.86 $+19.36
+  D/counter n=   58 win= 44.8% avgR=+0.800 net%=  +51.4 $pt=+8.861 /week=0.21 stretches=5/6 per-trade:$+19.50 $+9.87 $+10.72 $-0.89 $+0.72 $+26.86
+  D/neutral n=   38 win= 44.7% avgR=+1.022 net%=  +41.1 $pt=+10.816 /week=0.14 stretches=5/6 per-trade:$+11.64 $+13.58 $+23.17 $-3.26 $+0.34 $+20.76

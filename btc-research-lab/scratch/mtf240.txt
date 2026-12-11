@@ -1,0 +1,15 @@
+=== htf=240 mult=6.0 stop=5.0x (maker entry)
+off      n= 1452 win= 33.0% avgR=+0.136 net%= +177.5 $pt=+1.222 tpd=0.725 stretches=6/6 per-trade: $+2.88 $+1.27 $+1.06 $+2.15 $+0.30 $+0.10
+aligned  n=  943 win= 32.1% avgR=+0.124 net%=  +67.9 $pt=+0.720 tpd=0.472 stretches=4/6 per-trade: $-0.53 $+0.38 $+1.58 $+3.13 $-1.03 $+0.89
+counter  n=  948 win= 32.0% avgR=+0.088 net%=  +32.2 $pt=+0.339 tpd=0.474 stretches=3/6 per-trade: $+4.01 $+1.72 $-0.88 $+0.72 $-1.31 $-1.90
+neutral  n=  366 win= 35.5% avgR=+0.151 net%=  +41.8 $pt=+1.142 tpd=0.183 stretches=5/6 per-trade: $+1.46 $+1.52 $+2.26 $+3.76 $+1.19 $-3.23
+=== htf=120 mult=6.0 stop=5.0x (maker entry)
+off      n= 1452 win= 33.0% avgR=+0.136 net%= +177.5 $pt=+1.222 tpd=0.725 stretches=6/6 per-trade: $+2.88 $+1.27 $+1.06 $+2.15 $+0.30 $+0.10
+aligned  n= 1100 win= 29.7% avgR=+0.109 net%=  +63.9 $pt=+0.581 tpd=0.550 stretches=4/6 per-trade: $-0.02 $+0.27 $+0.71 $+2.99 $-1.14 $+0.76
+counter  n= 1091 win= 32.4% avgR=+0.092 net%=  +40.2 $pt=+0.368 tpd=0.546 stretches=3/6 per-trade: $+4.11 $+3.35 $-1.02 $+0.16 $-1.85 $-1.85
+neutral  n=  690 win= 29.6% avgR=+0.047 net%=   -6.8 $pt=-0.099 tpd=0.344 stretches=3/6 per-trade: $+0.29 $+1.44 $-1.25 $+0.57 $-0.97 $-0.33
+=== htf=60 mult=6.0 stop=5.0x (maker entry)
+off      n= 1452 win= 33.0% avgR=+0.136 net%= +177.5 $pt=+1.222 tpd=0.725 stretches=6/6 per-trade: $+2.88 $+1.27 $+1.06 $+2.15 $+0.30 $+0.10
+aligned  n= 1295 win= 30.7% avgR=+0.128 net%= +124.6 $pt=+0.962 tpd=0.647 stretches=6/6 per-trade: $+0.74 $+1.29 $+0.52 $+1.68 $+0.68 $+0.89
+counter  n= 1113 win= 31.8% avgR=+0.067 net%=  +10.6 $pt=+0.095 tpd=0.556 stretches=2/6 per-trade: $+3.62 $-0.39 $-1.15 $+1.43 $-1.78 $-0.77
+neutral  n= 1069 win= 29.7% avgR=+0.033 net%=  -23.0 $pt=-0.215 tpd=0.534 stretches=2/6 per-trade: $+1.46 $-0.62 $-0.98 $+1.55 $-1.36 $-1.10
