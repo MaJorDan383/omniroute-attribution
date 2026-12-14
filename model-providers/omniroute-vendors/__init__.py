@@ -98,9 +98,15 @@ def _build_profiles(cat):
     OmniRoute appears after the next successful fetch refreshes the snapshot.
     """
     offline = _safe(lambda: cat.catalog_offline(), None)
-    vendors = (offline.vendors() if offline is not None else {}) or {}
-    if not vendors:
-        vendors = {v: [] for v in _KNOWN_VENDORS}
+    vendors = dict((offline.vendors() if offline is not None else {}) or {})
+    # A row is built ONCE, here at import, while the catalog refreshes live. A vendor
+    # OmniRoute gained after this process started therefore had no row at all — its
+    # models stayed invisible until the next gateway restart even though
+    # `fetch_models()` reads them live. Keep a row for every known vendor with
+    # whatever the snapshot holds; `fetch_models()` fills each one live at picker
+    # open, and a vendor the router no longer serves resolves to an empty row.
+    for vendor in _KNOWN_VENDORS:
+        vendors.setdefault(vendor, [])
     # One snapshot object, read once: calling `cat.catalog()` inside the per-model loop
     # below re-entered the network fetch (measured 2.1s of a 3.2s boot with the router down).
     models_by_id = offline.models if offline is not None else {}
