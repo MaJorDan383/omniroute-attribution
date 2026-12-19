@@ -7,6 +7,7 @@ plugin-only — none patch Hermes itself.
 |---|---|---|
 | [`model-providers/omniroute-vendors/`](model-providers/omniroute-vendors/) | `model-provider` | Exposes [OmniRoute](https://github.com/mobidian/omniroute)'s upstream vendors as individual Hermes model-picker rows instead of one flat 2,000-model row. |
 | [`omniroute-attribution/`](omniroute-attribution/) | general plugin | Appends the resolved model + provider to the end of replies OmniRoute served via one of its routing combos (`auto/*`, `Hand Picked`). |
+| [`strata-lifecycle/`](strata-lifecycle/) | general plugin | Connects [Strata](https://github.com/Niko1221/Strata)'s local OpenAI-compatible engine to Hermes: keeps its served model in the picker, starts the runtime on demand (headless, no GUI), and adds a status-bar chip. |
 | [`unsloth-lifecycle/`](unsloth-lifecycle/) | general plugin | Keeps every [Unsloth Studio](https://unsloth.ai) model in the picker and starts the Studio API on demand when the desktop app is closed. |
 
 ## Install
@@ -18,9 +19,11 @@ Copy into `$HERMES_HOME/plugins/`, then restart Hermes.
 cp -r model-providers/omniroute-vendors "$HERMES_HOME/plugins/model-providers/"
 cp -r omniroute-attribution "$HERMES_HOME/plugins/"
 cp -r unsloth-lifecycle "$HERMES_HOME/plugins/"
+cp -r strata-lifecycle "$HERMES_HOME/plugins/"
 
 hermes plugins enable omniroute-attribution
 hermes plugins enable unsloth-lifecycle
+hermes plugins enable strata-lifecycle
 ```
 
 `omniroute-vendors` needs no enabling — provider discovery loads it, but a running
