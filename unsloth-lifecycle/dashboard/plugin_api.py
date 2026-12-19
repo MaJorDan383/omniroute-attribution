@@ -418,31 +418,39 @@ def _breadcrumb(payload: dict) -> None:
 
 
 def _catalogue(root: str, key: str, resident=(), studio_up: bool = True) -> list:
-    """Models the chip may load, from the provider's declared catalog.
+    """Models the chip can load: what Hermes declares plus EVERY chat model Studio holds.
 
-    The source is ``providers.unsloth.models`` -- what Hermes can be told to use, already
-    pruned of deleted ids by the catalog sync. Studio's full local inventory is deliberately
-    NOT the source: it also carries internals it never chat-serves (``vae_approx``,
-    ``clip-vit-large-patch14``, bare ``ref:...`` handles), which turns the menu into noise.
-    Inventory metadata is consulted only to classify an id.
+    Two sources, declared first (``providers.unsloth.models`` works with Studio closed and
+    is already pruned of deleted ids by the catalog sync), then Studio's local inventory --
+    the models Studio can actually serve right now, so the list is everything available and
+    not only the ids the provider row was synced to. Inventory metadata is also still the
+    classifier: internals Studio never chat-serves (``vae_approx``, ``clip-vit-...``, bare
+    ``ref:...`` handles, TTS/STT/embedding families) are filtered by ``_is_chat_model``.
 
-    Strictly chat-only: a resident model is NOT exempt. Studio frequently holds a TTS or STT
-    model (measured live: Chatterbox-Turbo was resident), and exempting the resident one put
-    it in the menu as a load target. Residency is reported separately by /status, so nothing
-    is lost by leaving it out here.
+    Strictly chat-only: a resident TTS/STT model is NOT exempt (Studio frequently holds
+    one). Residency is reported separately by /status, so nothing is lost by leaving it out.
     """
     resident = [m for m in (resident or ()) if m]
     inv = {}
-    # Inventory is a classifier only, never the source: the list itself comes from config,
-    # so the menu works with Studio closed. Probing it while down would just burn the
-    # request timeout on every poll for nothing.
+    live: list = []
+    # The inventory is a source AND a classifier. While down we still list the declared
+    # models (they need no probe) rather than burn the request timeout on every poll.
     if studio_up:
-        for entry in _inventory(root, key):
+        live = _inventory(root, key)
+        for entry in live:
             if isinstance(entry, dict) and isinstance(entry.get("id"), str):
                 inv[entry["id"]] = entry
 
-    ids = [m for m in _declared_model_ids(_unsloth_provider())
-           if _is_chat_model(inv.get(m), m)]
+    declared = [m for m in _declared_model_ids(_unsloth_provider())
+                if _is_chat_model(inv.get(m), m)]
+    ids = list(declared)
+    for entry in live:
+        mid = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(mid, str) or not mid.strip() or mid.lower().startswith("ref:"):
+            continue
+        if mid in ids or not _is_chat_model(entry, mid):
+            continue
+        ids.append(mid)
     ids += [m for m in resident if _is_chat_model(inv.get(m), m) and m not in ids]
 
     seen = set()

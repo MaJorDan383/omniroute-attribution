@@ -67,25 +67,26 @@ All optional, under `plugins.entries.unsloth-lifecycle.settings`:
 ## Statusbar chip (desktop app)
 
 The desktop half adds one chip to `statusBar.right` — `Unsloth <model>`, `Unsloth idle`,
-`Unsloth off`, or `Unsloth ?` when its backend is unreachable. Its menu shows the base URL,
-what is resident, whether the desktop app or this Hermes install owns the backend, and:
+`Unsloth off`, or `Unsloth ?` when its backend is unreachable. Its menu is three things:
 
-- **Unload model** — frees VRAM immediately, **whichever model is resident and whoever
-  owns the backend** (this Hermes install or the Studio desktop app). No ownership gate:
-  the app's model is usually what is in there, since Studio keeps whatever was last
-  picked, and freeing it on demand is the whole point of the action. Ownership is
-  *disclosed* in the menu rather than used to block.
-  This is the manual counterpart to `unload_on_switch`: the automatic path only fires
-  once a turn *has* run on another provider, so the chip exists to free the memory at the
-  moment you switch instead. It leaves the server up, so the next Unsloth turn reloads
-  weights rather than paying the full cold start.
-  The **automatic** unload keeps its ownership guard untouched — an unprompted eviction
-  must not fight the desktop app.
+- **Load model / Unload model** — one 2-way item. Unload when the model Hermes will ask for
+  (`providers.unsloth.model`) is resident: frees VRAM immediately, **whoever owns the
+  backend** (this Hermes install or the Studio desktop app), leaving the server up so the
+  next Unsloth turn reloads weights rather than paying a cold start. Owned-by is not a
+  gate; the app's model is usually what is in there and freeing it on demand is the point.
+  Load otherwise: starts Studio headlessly (`--api-only`) if needed and loads that model,
+  fetching the smallest GGUF first when its weights are absent (`Load model (downloads)`).
+  While a start, download or load runs, the same item is a spinner with the live phase.
+  This is the manual counterpart to `unload_on_switch`, which only fires once a turn *has*
+  run on another provider; the automatic path keeps its app-ownership guard.
+- **Models** — every chat model available: the declared catalogue first, then Studio's
+  own local inventory (`/api/models/local`, cached 5 min) with the same chat-only filter.
+  The resident one is a `Loaded` status line; every other row is a `Load` button (marked
+  `Load (downloads)` when its weights are not on disk, which fetch-then-loads).
 - **Unload when a turn uses another provider** — toggles `unload_on_switch`.
 
-It **refuses** (409, with the reason in the menu) while the Unsloth desktop app is running:
-that backend is the app's, and yanking its model would interrupt it. Studio's own 900 s
-idle timer covers that case.
+Failures surface as one short line under the toggle (a refused unload, a load/start error,
+or the "window below 64K" warning) and vanish once that state is gone.
 
 This half is opt-in by design — a folder carrying `.hermes-package.json` inventories as
 `disabled` regardless of `defaultEnabled`, so enable it once under **Capabilities →
@@ -192,8 +193,9 @@ still *succeeds*, just not locally. That is silent and expensive, so:
   (`/api/hub/gguf-download-progress` + `download-status`) as `busy.download`, checks free disk
   first, then loads and waits for residency. LoRA/adapter, mmproj and `experimental/` variants
   are skipped: the smallest entry in one repo is a 0.68 GB LoRA that cannot answer a request.
-- the chip has a **Load a model** menu listing the catalogue, and picking one loads it.
-  It is manual on purpose: grabbing VRAM on a guess is your call. Two behaviours matter:
+- the chip's **Load model** action loads the model Hermes will ask for
+  (`providers.unsloth.model`), and it is manual on purpose: grabbing VRAM on a guess is your
+  call. Two behaviours matter:
   - **it starts Studio headlessly if nothing is running** (`--api-only`, `CREATE_NO_WINDOW`),
     so one click goes from "Unsloth closed" to "model resident" with no GUI. Measured on
     this host: spawn returns instantly, backend healthy in ~14 s.

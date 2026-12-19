@@ -1,24 +1,27 @@
 /**
  * Unsloth lifecycle — desktop half.
  *
- * One status-bar chip showing whether the local Unsloth Studio backend is up and
- * which model is holding VRAM, plus a menu with a manual "free VRAM now".
+ * A status-bar chip showing whether the local Unsloth Studio backend is up and which
+ * model it holds, with a menu of just two controls:
  *
- * Why a manual unload: the agent half unloads automatically when a turn runs on
- * another provider, but that only fires once a turn *has* run. This chip lets the
- * user free the VRAM at the moment they switch, instead of waiting for the first
- * turn on the new provider.
+ *   1. one 2-way Load / Unload toggle. Unload frees VRAM now; Load starts the backend
+ *      headlessly (--api-only) if needed and loads the model Hermes will ask for
+ *      (providers.unsloth.model), fetching it first when its weights are not on disk.
+ *      Spinner + phase label while a start, download or load is in flight.
+ *   2. the auto-unload toggle ("Unload when a turn uses another provider").
  *
- * Data: GET /api/plugins/unsloth-lifecycle/status (dashboard half reads Studio
- * directly). POST /unload frees VRAM; POST /settings toggles unload_on_switch.
+ * Why the chip exists next to the Python half: the agent half starts Studio when a turn
+ * needs it and unloads after the user moves away. Those are "after the fact" — this chip
+ * frees the VRAM at the moment the user switches, or loads the model ahead of the turn.
+ *
+ * Data: GET /api/plugins/unsloth-lifecycle/status (dashboard half reads Studio directly).
+ * POST /load, POST /unload free/claim VRAM; POST /settings toggles unload_on_switch.
  *
  * Plain ESM, loaded uncompiled — UI is jsx() calls, not JSX syntax.
  *
- * SDK notes (verified against the installed SDK, same as the ZONOS3 chip):
+ * SDK notes (verified against the installed SDK, same as the Strata chip):
  *   - `jsx` comes from 'react/jsx-runtime', not from the SDK.
- *   - Only five DropdownMenu parts ship (Menu/Content/Item/Separator/Trigger);
- *     there is no DropdownMenuLabel, so a styled div is the section label.
- *   - Atom subscription is `useValue`; `useQuery` is the polling layer.
+ *   - Only five DropdownMenu parts ship (Menu/Content/Item/Separator/Trigger).
  *   - `ctx.rest(path, opts)` is the only door to this plugin's backend.
  */
 
@@ -39,41 +42,26 @@ const ID = 'unsloth-lifecycle'
 // A poll is two local HTTP calls (~78 ms), so waiting a whole 5 s to notice that Studio
 // finally came up is pure delay. Poll hard only while something is actually changing.
 const BUSY_POLL_MS = 1000     // a load or a backend start is in flight
-const POLL_MS = 3000          // backend up: switch/unload notices land quickly
+const POLL_MS = 3000          // backend up
 const DOWN_POLL_MS = 2000     // backend down: notice a fresh launch within ~2 s
-const MAX_MENU_MODELS = 15
-// Sentinel for "free everything": a distinct truthy value, because busyUnload is what the
-// menu keys its spinners off and '' would read as idle.
-const ALL_TARGET = '*all*'
+const NOTE = 'px-2 pb-1 text-xs text-muted-foreground'
 const MENU_LABEL =
   'px-2 py-1 text-[0.6875rem] font-semibold uppercase tracking-wide text-muted-foreground'
-const NOTE = 'px-2 pb-1 text-xs text-muted-foreground'
 
-/** "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF" -> "LFM2.5-24B-A2B-Uncensored"
- *  Also handles the absolute Windows path Studio reports for an inventory-loaded
- *  model ("C:\models\x\Bar-9B-GGUF"), which would otherwise fill the statusbar. */
+/** "AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF" -> "LFM2.5-24B-A2B-Uncensored" */
+function shortModel(id) {
+  if (!id) return ''
+  const text = String(id)
+  const base = text.split(/[\\/]/).filter(Boolean).pop() || text
+  return base.replace(/-GGUF$/i, '')
+}
+
 /** {bytes,total,percent} -> "Downloading 12.4 / 27.8 GB (45%)" */
 function downloadLabel(d) {
   if (!d) return 'Preparing download…'
   const gb = (n) => `${(Number(n || 0) / 1e9).toFixed(1)} GB`
   if (!d.total) return d.quant ? `Downloading ${d.quant}…` : 'Preparing download…'
   return `Downloading ${gb(d.bytes)} / ${gb(d.total)} (${Math.round(Number(d.percent) || 0)}%)`
-}
-
-/** Seconds -> "just now" / "4 min ago" / "2 h ago". */
-function ago(seconds) {
-  const s = Math.max(0, Math.round(Number(seconds) || 0))
-  if (s < 45) return 'just now'
-  if (s < 3600) return `${Math.round(s / 60)} min ago`
-  if (s < 86400) return `${Math.round(s / 3600)} h ago`
-  return `${Math.round(s / 86400)} d ago`
-}
-
-function shortModel(id) {
-  if (!id) return ''
-  const text = String(id)
-  const base = text.split(/[\\/]/).filter(Boolean).pop() || text
-  return base.replace(/-GGUF$/i, '')
 }
 
 function label(state) {
@@ -84,8 +72,6 @@ function label(state) {
 }
 
 function UnslothChip({ ctx }) {
-  // Poll hard only while a model is resident. Choosing the interval through state keeps
-  // this working across react-query versions that changed the refetchInterval signature.
   const [pollMs, setPollMs] = useState(POLL_MS)
   const status = useQuery({
     queryKey: [ID, 'status'],
@@ -95,8 +81,8 @@ function UnslothChip({ ctx }) {
   const [busyUnload, setBusy] = useState(false)
   const [busyLoad, setBusyLoad] = useState(false)
   const [notice, setNotice] = useState('')
-  // Bounded poll + unmount safety: a plugin reload during an unload otherwise
-  // leaves timers writing into a disposed component.
+  // Bounded poll + unmount safety: a plugin reload during an unload otherwise leaves
+  // timers writing into a disposed component.
   const timerRef = useRef(null)
   const aliveRef = useRef(true)
 
@@ -114,7 +100,7 @@ function UnslothChip({ ctx }) {
     setPollMs(serverBusy || busyLoad ? BUSY_POLL_MS : d.server_up ? POLL_MS : DOWN_POLL_MS)
   }, [status.data, busyLoad])
 
-  // A refusal ("the app owns it") is only meaningful for the state it was raised in.
+  // A refusal is only meaningful for the state it was raised in.
   useEffect(() => {
     setNotice('')
   }, [status.data && status.data.loaded && status.data.loaded[0], status.data && status.data.app_pid])
@@ -123,48 +109,32 @@ function UnslothChip({ ctx }) {
   const up = Boolean(state.server_up)
   const loaded = state.loaded || []
   const model = loaded[0] || ''
-  // busyUnload holds the target being freed (a model id, or ALL_TARGET), so each row can
-  // show its own spinner instead of every row spinning at once.
   const busy = Boolean(busyUnload)
-  const busyTarget = busyUnload || ''
-  // The route returns as soon as it accepts the work, so progress is server-reported:
-  // starting -> waiting -> loading -> done. Watching that is what lets the chip show a
-  // truthful 'Starting Unsloth…' instead of a fake spinner on a request that already
-  // returned.
   const serverBusy = state.busy || {}
   const loadInFlight = Boolean(serverBusy.loading) || busyLoad
   const phase = serverBusy.phase || ''
-  const loadTarget = serverBusy.target || ''
-  // Hermes always requests the configured default. Studio keeps whatever was last
-  // picked, so "something is resident" is often the WRONG model -- that mismatch is
-  // why the Load button used to sit dead.
-  const wantModel = state.default_model || ''
-  const needsLoad = !loaded.length || (Boolean(wantModel) && model !== wantModel)
+  // Hermes keeps requesting providers.unsloth.model even when Studio holds something
+  // else; "resident" therefore means the model Hermes will ask for is the one loaded.
+  const wantModel = state.default_model || state.configured_model || ''
   const onSwitch = state.unload_on_switch !== false
 
-  // One teardown for the whole backend, or just the row that asked.
-  const unload = (target) => {
-    setBusy(target || ALL_TARGET)
+  const targetId = wantModel || (state.models && state.models[0] && state.models[0].id) || ''
+  const wantEntry = (state.models || []).find((entry) => entry.id === targetId)
+  // Weights absent: the backend fetches the smallest GGUF first (download: true) and the
+  // route reports real progress per phase.
+  const drop = Boolean(wantEntry && wantEntry.local === false)
+  const residentOk = loaded.length > 0 && (!wantModel || model === wantModel)
+
+  const unload = () => {
+    setBusy(true)
     setNotice('')
     ctx
       // The bridge's default request budget is 30 s, but a large GGUF teardown can run
-      // for well over two minutes (Studio documents 160 s for a 600 GB model). Without
-      // an explicit budget the chip would report a failure while the unload was still
-      // progressing. Matches the server-side cap.
-      .rest('/unload', {
-        method: 'POST',
-        // Targeting one model keeps a row's Unload from evicting the other
-        // tenants Studio may be holding.
-        body: target ? { model: target } : {},
-        timeoutMs: 210000
-      })
+      // for well over two minutes (Studio documents 160 s for a 600 GB model).
+      .rest('/unload', { method: 'POST', body: {}, timeoutMs: 210000 })
       .then((result) => {
-        // A refusal can arrive either as a rejection or as a body with ok:false,
-        // depending on the bridge. Treat both as a failure, or a refused unload
-        // would poll ten times and then quietly show the model still loaded with
-        // no explanation.
+        if (!aliveRef.current) return
         if (result && result.ok === false) {
-          if (!aliveRef.current) return
           setBusy(false)
           setNotice(
             result.error
@@ -173,10 +143,8 @@ function UnslothChip({ ctx }) {
           status.refetch()
           return
         }
-        // Teardown runs on the server's thread; poll promptly rather than
-        // refetching once and showing a stale "loaded". The chain is bounded and
-        // cancelled on unmount (see timerRef) so a reload mid-unload cannot keep
-        // firing state updates into a dead component.
+        // Teardown runs on the server's thread; poll promptly rather than refetching once
+        // and showing a stale "loaded". Bounded and cancelled on unmount.
         let tries = 0
         const tick = () => {
           if (!aliveRef.current) return
@@ -200,17 +168,15 @@ function UnslothChip({ ctx }) {
   }
 
   // Loading a big GGUF takes minutes, so /load accepts the work and returns. Only the
-  // accept is waited on here; the progress comes from /status (busy.phase), which the
-  // chip already polls at 1 s while that is true.
+  // accept is waited on here; progress comes from /status (busy.phase).
   const load = (modelId, download) => {
+    const target = String(modelId || targetId || '').trim()
     setBusyLoad(true)
     setNotice('')
     ctx
-      // `download: true` for a model whose weights are absent: the worker then fetches the
-      // smallest GGUF variant first and loads it, reporting real progress per phase.
       .rest('/load', {
         method: 'POST',
-        body: download ? { model: modelId, download: true } : { model: modelId },
+        body: download ? { model: target, download: true } : { model: target },
         timeoutMs: 30000
       })
       .then((result) => {
@@ -234,6 +200,24 @@ function UnslothChip({ ctx }) {
       .catch(() => {})
   }
 
+  // One 2-way control: Unload when Hermes' model is the one loaded, otherwise Load it.
+  const phaseLabel = busy
+    ? 'Freeing VRAM…'
+    : loadInFlight
+      ? (phase === 'downloading' || phase === 'choosing')
+        ? downloadLabel(serverBusy.download)
+        : phase === 'loading'
+          ? `Loading ${shortModel(serverBusy.target || targetId)}…`
+          : 'Starting Unsloth…'
+      : null
+  const toggleDisabled = busy || loadInFlight || (residentOk && !state.can_unload)
+  const toggleIcon = busy || loadInFlight ? 'sync' : residentOk ? 'debug-stop' : 'play'
+  const toggle = () => {
+    if (toggleDisabled) return
+    if (residentOk) unload()
+    else load()
+  }
+
   return jsx(DropdownMenu, {
     children: [
       jsx(DropdownMenuTrigger, {
@@ -248,8 +232,8 @@ function UnslothChip({ ctx }) {
           ),
           children: [
             jsx(Codicon, {
-              name: busy ? 'sync' : up ? 'server-process' : 'server',
-              spinning: Boolean(busy),
+              name: busy || loadInFlight ? 'sync' : up ? 'server-process' : 'server',
+              spinning: Boolean(busy || loadInFlight),
               className: 'hermes-unsloth-chip-icon'
             }),
             jsx('span', { className: 'hermes-unsloth-chip-label', children: label(state) })
@@ -260,106 +244,54 @@ function UnslothChip({ ctx }) {
         align: 'end',
         className: 'w-64',
         children: [
-          jsx('div', { className: MENU_LABEL, children: 'Unsloth Studio' }),
-          jsx('div', {
-            className: `${NOTE} space-y-1`,
+          jsx(DropdownMenuItem, {
+            disabled: toggleDisabled,
+            onSelect: toggle,
             children: [
-              jsx('div', {
-                children: state.ok === false
-                  ? 'Status unavailable (plugin backend not reachable)'
-                  : up ? `Backend: up (${state.base_url})` : 'Backend: not running'
+              jsx(Codicon, {
+                name: toggleIcon,
+                spinning: Boolean(busy || loadInFlight),
+                className: 'mr-2 text-xs'
               }),
-              up
-                ? jsx('div', {
-                  children: loaded.length
-                    ? `Loaded: ${shortModel(model)}`
-                    : 'Loaded: nothing (no VRAM held)'
-                })
-                : null,
-              state.app_owned
-                ? jsx('div', { children: 'Owned by: desktop app' })
-                : up
-                  ? jsx('div', { children: 'Owned by: this Hermes install' })
-                  : null
-            ]
-          }),
-          (() => {
-            const d = state.diagnostics || {}
-            const rows = []
-            // Hermes keeps requesting providers.unsloth.model even after that GGUF is
-            // deleted, so the picker and this chip would otherwise advertise a model that
-            // cannot be served. Say it instead of quietly substituting.
-            if (state.default_stale) {
-              rows.push(
-                `Configured default is gone: ${shortModel(state.configured_model)} — not served any more`
-              )
-            }
-            if (d.last_start_error) {
-              rows.push(`Last start failed: ${d.last_start_error}`)
-            }
-            if (d.catalog_count !== null && d.catalog_count !== undefined) {
-              const at = d.last_sync_at ? ` (${ago(Date.now() / 1000 - d.last_sync_at)})` : ''
-              rows.push(`Catalog: ${d.catalog_count} model(s)${at}`)
-            }
-            if (d.last_unload_at) {
-              rows.push(`Last unload: ${ago(Date.now() / 1000 - d.last_unload_at)}`)
-            }
-            if (!rows.length) return null
-            return [
-              jsx(DropdownMenuSeparator, { key: 'diag-sep' }),
-              jsx('div', { key: 'diag-label', className: MENU_LABEL, children: 'Last activity' }),
-              jsx('div', {
-                key: 'diag-body',
-                className: `${NOTE} space-y-1`,
-                children: rows.map((text, i) => jsx('div', { key: i, children: text }))
+              jsx('span', {
+                className: 'font-medium',
+                children: phaseLabel
+                  || (residentOk
+                    ? 'Unload model'
+                    : drop ? 'Load model (downloads)' : 'Load model')
               })
             ]
-          })(),
+          }),
           jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'Load a model' }),
-          // The catalog, not a single guess: picking the model is the user's call, and the
-          // backend is started headlessly (--api-only) so this works with the GUI closed.
-          // One row per model, with its own action: a resident model offers Unload, anything
-          // else offers Load. That is stateful per row rather than one global pair of buttons,
-          // so freeing the model you are looking at is one click and never evicts the others.
-          ...(state.models || []).slice(0, MAX_MENU_MODELS).map((entry) => {
-            const isResident = Boolean(entry.resident)
-            const rowBusy = busyTarget === entry.id
-            const rowDisabled = loadInFlight || busy
-            const drop = entry.local === false
-            const verb = isResident
-              ? (rowBusy ? 'Unloading…' : 'Unload')
-              : drop
-                ? 'Load (downloads)'
-                : 'Load'
+          jsx('div', { className: MENU_LABEL, children: 'Models' }),
+          // Every chat model available, not only the id the provider row was synced to:
+          // the declared catalog first, then Studio's own local inventory. A resident row
+          // is a status line; the others are Load buttons that fetch missing weights first.
+          ...(state.models || []).map((entry) => {
+            const rowResident = Boolean(entry.resident)
+            const rowDrop = entry.local === false
+            const rowDisabled = rowResident || loadInFlight || busy
             return jsx(DropdownMenuItem, {
               key: `model-${entry.id}`,
               disabled: rowDisabled,
               onSelect: () => {
                 if (rowDisabled) return
-                if (isResident) unload(entry.id)
-                else load(entry.id, drop)
+                load(entry.id, rowDrop)
               },
               children: [
                 jsx(Codicon, {
-                  name: rowBusy ? 'sync' : isResident ? 'debug-stop' : 'play',
-                  spinning: rowBusy,
+                  name: rowResident ? 'check' : loadInFlight ? 'sync' : 'play',
+                  spinning: !rowResident && Boolean(loadInFlight),
                   className: 'mr-2 text-xs'
                 }),
-                // The action comes first so the eye lands on what the row does, then the name.
-                jsx('span', { className: 'font-medium', children: verb }),
+                jsx('span', {
+                  className: 'font-medium',
+                  children: rowResident ? 'Loaded' : rowDrop ? 'Load (downloads)' : 'Load'
+                }),
                 jsx('span', {
                   className: 'ml-2 truncate text-muted-foreground',
                   children: shortModel(entry.id)
                 }),
-                // Weights absent: clicking is honest about it (the route answers 409 with the
-                // explanation) rather than appearing to load and hanging.
-                drop && !isResident
-                  ? jsx('span', {
-                    className: 'ml-2 text-[0.6875rem] text-muted-foreground',
-                    children: 'not on disk'
-                  })
-                  : null,
                 entry.id === wantModel
                   ? jsx('span', {
                     className: 'ml-2 text-[0.6875rem] text-muted-foreground',
@@ -369,121 +301,24 @@ function UnslothChip({ ctx }) {
               ]
             })
           }),
-          (state.models || []).length > MAX_MENU_MODELS
-            ? jsx('div', {
-              className: NOTE,
-              children: `+${(state.models || []).length - MAX_MENU_MODELS} more`
-            })
-            : null,
           !(state.models || []).length
-            ? jsx('div', {
-              className: NOTE,
-              // The list comes from providers.unsloth.models, so a closed Studio is not the
-              // reason it would be empty -- say what is actually true.
-              children: 'No models yet — add ids to providers.unsloth.models.'
-            })
+            ? jsx('div', { className: NOTE, children: 'No models found.' })
             : null,
-          // /load returns on accept, so this is the only truthful progress signal.
-          loadInFlight
-            ? jsx('div', {
-              className: NOTE,
-              children: phase === 'downloading' || phase === 'choosing'
-                ? downloadLabel(serverBusy.download)
-                : phase === 'loading'
-                  ? `Loading ${shortModel(loadTarget || wantModel)}…`
-                  : 'Starting Unsloth (headless)…'
-            })
-            : serverBusy.phase === 'error' && serverBusy.error
-              ? jsx('div', { className: NOTE, children: serverBusy.error })
-              // A successful load can still be unusable: a saved context under 64000 fails
-              // every Hermes turn. Say it here rather than showing a green "loaded".
-              : serverBusy.warning
-                ? jsx('div', { className: NOTE, children: serverBusy.warning })
-                : null,
-          // Starting the backend is not the same as serving: Studio answers
-          // /v1/chat/completions with 404 while nothing is resident, so a turn silently
-          // falls back to another provider. Say it plainly.
-          !up && !loadInFlight
-            ? jsx('div', {
-              className: NOTE,
-              children: 'Backend off — picking a model starts it.'
-            })
-            : up && !loaded.length && !loadInFlight
-              ? jsx('div', {
-                className: NOTE,
-                children: 'Nothing loaded — turns will fall back to another provider.'
-              })
-              : serverBusy.phase === 'error'
-                ? null
-                : state.default_stale
-                  ? jsx('div', {
-                    className: NOTE,
-                    children: `Default gone: ${shortModel(state.configured_model)}`
-                  })
-                  : needsLoad && !loadInFlight
-                    ? jsx('div', {
-                      className: NOTE,
-                      children: `Hermes wants ${wantModel ? shortModel(wantModel) : 'another model'}`
-                    })
-                    : null,
-          // The load/unload actions now live on each row above, so the only global action left
-          // is freeing everything at once -- kept because a resident model that is NOT in the
-          // configured model list would otherwise have no row to unload it from.
-          loaded.length > 1
-            ? jsx(DropdownMenuItem, {
-              disabled: busy,
-              onSelect: () => {
-                if (!busy) unload()
-              },
-              children: [
-                jsx(Codicon, {
-                  name: busyTarget === ALL_TARGET ? 'sync' : 'debug-stop',
-                  spinning: busyTarget === ALL_TARGET,
-                  className: 'mr-2 text-xs'
-                }),
-                busyTarget === ALL_TARGET
-                  ? 'Unloading all…'
-                  : `Unload all ${loaded.length} resident`
-              ]
-            })
-            : null,
-          // A resident model missing from the catalog has no row to act on. Say so instead of
-          // leaving it invisible: that was the dead end that made a global unload necessary.
-          up && loaded.filter((m) => !((state.models || []).some((e) => e.id === m))).length
-            ? jsx('div', {
-              className: NOTE,
-              children: `Not in list: ${loaded
-                .filter((m) => !((state.models || []).some((e) => e.id === m)))
-                .map(shortModel)
-                .join(', ')}`
-            })
-            : null,
-          // Ownership is disclosed, not used to block: unloading from here frees VRAM whoever
-          // started the backend. Worth saying out loud only because it can evict a model the
-          // desktop app is mid-conversation with.
-          state.app_owned && loaded.length
-            ? jsx('div', {
-              className: NOTE,
-              children: 'Owned by the desktop app — Studio will reload on demand.'
-            })
-            : null,
-          notice ? jsx('div', { className: NOTE, children: notice }) : null,
           jsx(DropdownMenuSeparator, {}),
-          jsx('div', { className: MENU_LABEL, children: 'Automation' }),
           jsx(DropdownMenuItem, {
             onSelect: () => save(!onSwitch),
             children: [
-              jsx(Codicon, {
-                name: onSwitch ? 'check' : 'blank',
-                className: 'mr-2 text-xs'
-              }),
+              jsx(Codicon, { name: onSwitch ? 'check' : 'blank', className: 'mr-2 text-xs' }),
               'Unload when a turn uses another provider'
             ]
           }),
-          jsx('div', {
-            className: NOTE,
-            children: 'Next turn on another provider.'
-          })
+          notice ? jsx('div', { className: NOTE, children: notice }) : null,
+          !notice && serverBusy.phase === 'error' && serverBusy.error
+            ? jsx('div', { className: NOTE, children: serverBusy.error })
+            : null,
+          !notice && serverBusy.warning
+            ? jsx('div', { className: NOTE, children: serverBusy.warning })
+            : null
         ]
       })
     ]
