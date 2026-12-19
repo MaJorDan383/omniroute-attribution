@@ -3,7 +3,7 @@
   "label": "Strata",
   "description": "Strata residency: whether the local runtime is up, which model is holding VRAM, a one-click load, and a manual unload so switching providers does not wait for the first turn on the new one.",
   "icon": "ServerCog",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "api": "plugin_api.py",
   "tab": {
     "hidden": true

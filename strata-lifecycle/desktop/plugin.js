@@ -2,10 +2,12 @@
  * Strata lifecycle — desktop half.
  *
  * A status-bar chip showing whether the local Strata runtime is up and which model it
- * holds, with a menu of just two controls:
+ * holds. The menu has two things:
  *
- *   1. one 2-way Load / Unload toggle (Load when nothing is loaded, Unload when a model
- *      is resident, spinner + phase label while a start or load is in flight), and
+ *   1. **Models** — every model Strata has installed (plus what Hermes declares). Each row
+ *      is a Load button; the row of the model that is loaded is the Unload button (same
+ *      spot, same row). Spinner on the row that is working, plus a phase line while a
+ *      start or load runs. There is no other Load/Unload control anywhere in the menu.
  *   2. the auto-unload toggle ("Unload when a turn uses another provider").
  *
  * Why the chip exists next to the Python half: the agent half starts Strata when a turn
@@ -100,6 +102,7 @@ function StrataChip({ ctx }) {
   const up = Boolean(state.server_up)
   const loaded = state.loaded || []
   const model = loaded[0] || ''
+  const resident = loaded.length > 0
   const busy = Boolean(busyUnload)
   const serverBusy = state.busy || {}
   const loadInFlight = Boolean(serverBusy.loading) || busyLoad
@@ -177,28 +180,16 @@ function StrataChip({ ctx }) {
       .catch(() => {})
   }
 
-  // The single 2-way control: which action it offers depends only on whether a model is
-  // resident. Busy and error states describe themselves, so there is never a dead button.
-  const resident = loaded.length > 0
-  const phaseLabel = busy
-    ? 'Freeing VRAM…'
-    : loadInFlight
-      ? (phase === 'loading' || phase === 'waiting-resident'
-        ? `Loading ${shortModel(serverBusy.target || wantModel)}…`
-        : phase === 'waiting'
-          ? 'Waiting for Strata…'
-          : 'Starting Strata…')
-      : null
-  const toggleDisabled = busy || loadInFlight || (resident && !state.can_unload)
-  const toggleIcon = busy || loadInFlight
-    ? 'sync'
-    : resident ? 'debug-stop' : 'play'
-
-  const toggle = () => {
-    if (toggleDisabled) return
-    if (resident) unload()
-    else load()
-  }
+  // No separate Load/Unload control: each model row carries its own action (Load, or Unload
+  // for the model that is loaded). Only the progress line is global -- one load or unload
+  // runs at a time.
+  const progressNote = loadInFlight
+    ? (phase === 'loading' || phase === 'waiting-resident'
+      ? `Loading ${shortModel(serverBusy.target || wantModel)}…`
+      : phase === 'waiting'
+        ? 'Waiting for Strata…'
+        : 'Starting Strata…')
+    : null
 
   return jsx(DropdownMenu, {
     children: [
@@ -226,44 +217,32 @@ function StrataChip({ ctx }) {
         align: 'end',
         className: 'w-64',
         children: [
-          jsx(DropdownMenuItem, {
-            disabled: toggleDisabled,
-            onSelect: toggle,
-            children: [
-              jsx(Codicon, {
-                name: toggleIcon,
-                spinning: Boolean(busy || loadInFlight),
-                className: 'mr-2 text-xs'
-              }),
-              jsx('span', {
-                className: 'font-medium',
-                children: phaseLabel || (resident ? 'Unload model' : 'Load model')
-              })
-            ]
-          }),
-          jsx(DropdownMenuSeparator, {}),
           jsx('div', { className: MENU_LABEL, children: 'Models' }),
           // Every model Strata has installed, not only the one Hermes's provider row was
-          // synced to. The resident row is a status line; the others are Load buttons.
+          // synced to. Each row is a Load button; the loaded model's row is the Unload one.
           ...(state.models || []).map((entry) => {
             const rowResident = Boolean(entry.resident)
-            const rowDisabled = rowResident || loadInFlight || busy
+            const rowDisabled = loadInFlight || busy || (rowResident && !state.can_unload)
+            const rowBusy = rowResident ? busy : loadInFlight
             return jsx(DropdownMenuItem, {
               key: `model-${entry.id}`,
               disabled: rowDisabled,
               onSelect: () => {
                 if (rowDisabled) return
-                load(entry.id)
+                if (rowResident) unload()
+                else load(entry.id)
               },
               children: [
                 jsx(Codicon, {
-                  name: rowResident ? 'check' : loadInFlight ? 'sync' : 'play',
-                  spinning: !rowResident && Boolean(loadInFlight),
+                  name: rowBusy ? 'sync' : rowResident ? 'debug-stop' : 'play',
+                  spinning: Boolean(rowBusy),
                   className: 'mr-2 text-xs'
                 }),
                 jsx('span', {
                   className: 'font-medium',
-                  children: rowResident ? 'Loaded' : 'Load'
+                  children: rowResident
+                    ? (busy ? 'Freeing VRAM…' : 'Unload')
+                    : (loadInFlight ? 'Loading…' : 'Load')
                 }),
                 jsx('span', {
                   className: 'ml-2 truncate text-muted-foreground',
@@ -289,6 +268,7 @@ function StrataChip({ ctx }) {
               'Unload when a turn uses another provider'
             ]
           }),
+          progressNote ? jsx('div', { className: NOTE, children: progressNote }) : null,
           notice ? jsx('div', { className: NOTE, children: notice }) : null,
           !notice && serverBusy.phase === 'error' && serverBusy.error
             ? jsx('div', { className: NOTE, children: serverBusy.error })

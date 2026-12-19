@@ -168,17 +168,15 @@ letting every turn be refused for an unexplained reason.
 ## Statusbar chip (desktop app)
 
 One chip in `statusBar.right`: `Strata <model>`, `Strata idle`, `Strata off`, or
-`Strata ?` when its backend is unreachable. Its menu is three things:
+`Strata ?` when its backend is unreachable. Its menu has two parts:
 
-- **Load / Unload** — one 2-way item: `Load model` when nothing is resident (starts Strata
-  with the selected model, then `POST /v1/load`), `Unload model` when a model is resident
-  (`POST /v1/unload`, freeing VRAM now, whoever owns the runtime), and a spinner with the
-  live phase (`Starting Strata…` → `Waiting for Strata…` → `Loading <model>…`) while either
-  is in flight. Load reports real phases through `/status` because a cold expert pack takes
-  minutes.
 - **Models** — every model Strata has installed (`strata models list`, cached 30 s) plus
-  whatever `providers.strata` declares, listed in full. The resident one is a `Loaded`
-  status line; every other row is a `Load` button that loads that id (`POST /v1/load`).
+  whatever `providers.strata` declares, listed in full. Each row carries the action for
+  that model: the loaded model's row is **Unload** (`POST /v1/unload`, freeing VRAM now,
+  whoever owns the runtime); every other row is **Load** (`POST /v1/load` for that id,
+  which starts Strata headlessly first if nothing is running). The working row spins, and a
+  phase line below reports `Starting Strata…` → `Waiting for Strata…` →
+  `Loading <model>…`. There is no separate Load/Unload control anywhere else in the menu.
 - **Unload when a turn uses another provider** — toggles `unload_on_switch`. The automatic
   path stays gated on app ownership; the manual Unload does not, because freeing memory is
   the point.
