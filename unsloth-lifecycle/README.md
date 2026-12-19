@@ -67,23 +67,19 @@ All optional, under `plugins.entries.unsloth-lifecycle.settings`:
 ## Statusbar chip (desktop app)
 
 The desktop half adds one chip to `statusBar.right` — `Unsloth <model>`, `Unsloth idle`,
-`Unsloth off`, or `Unsloth ?` when its backend is unreachable. Its menu is three things:
+`Unsloth off`, or `Unsloth ?` when its backend is unreachable. Its menu has two parts:
 
-- **Load model / Unload model** — one 2-way item. Unload when the model Hermes will ask for
-  (`providers.unsloth.model`) is resident: frees VRAM immediately, **whoever owns the
-  backend** (this Hermes install or the Studio desktop app), leaving the server up so the
-  next Unsloth turn reloads weights rather than paying a cold start. Owned-by is not a
-  gate; the app's model is usually what is in there and freeing it on demand is the point.
-  Load otherwise: starts Studio headlessly (`--api-only`) if needed and loads that model,
-  fetching the smallest GGUF first when its weights are absent (`Load model (downloads)`).
-  While a start, download or load runs, the same item is a spinner with the live phase.
-  This is the manual counterpart to `unload_on_switch`, which only fires once a turn *has*
-  run on another provider; the automatic path keeps its app-ownership guard.
-- **Models** — every chat model available: the declared catalogue first, then Studio's
-  own local inventory (`/api/models/local`, cached 5 min) with the same chat-only filter.
-  The resident one is a `Loaded` status line; every other row is a `Load` button (marked
-  `Load (downloads)` when its weights are not on disk, which fetch-then-loads).
-- **Unload when a turn uses another provider** — toggles `unload_on_switch`.
+- **Models** — every chat model available: the declared catalogue first
+  (`providers.unsloth.models`), then Studio's own local inventory (`/api/models/local`,
+  cached 5 min) with the same chat-only filter. Each row carries the action for that model:
+  a non-resident row is **Load** (starts Studio headlessly with `--api-only` if needed,
+  loads that id, and shows `Load (downloads)` when its weights are not on disk so the route
+  fetches them first); the loaded model's row is **Unload** (`POST /unload`, frees VRAM now,
+  whoever owns the backend). The working row spins and a phase line reports progress
+  (`Starting Unsloth…`, `Downloading x / y GB`, `Loading <model>…`). There is no
+  separate Load/Unload control anywhere else in the menu.
+- **Unload when a turn uses another provider** — toggles `unload_on_switch`. The automatic
+  path stays gated on app ownership; the manual Unload does not.
 
 Failures surface as one short line under the toggle (a refused unload, a load/start error,
 or the "window below 64K" warning) and vanish once that state is gone.
