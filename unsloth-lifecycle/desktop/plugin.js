@@ -267,15 +267,15 @@ function UnslothChip({ ctx }) {
                       : rowDrop ? 'Load (downloads)' : 'Load')
                 }),
                 jsx('span', {
-                  className: 'ml-2 truncate text-muted-foreground',
-                  children: shortModel(entry.id)
-                }),
-                entry.id === wantModel
-                  ? jsx('span', {
-                    className: 'ml-2 text-[0.6875rem] text-muted-foreground',
-                    children: 'Hermes default'
-                  })
-                  : null
+                  // The pinned row (the model Hermes actually asks for) shows its full id
+                  // instead of the short label, so it is unambiguous which model is wired in.
+                  className: 'ml-2 text-muted-foreground'
+                    + (entry.id === wantModel ? '' : ' truncate'),
+                  style: entry.id === wantModel
+                    ? { minWidth: 0, whiteSpace: 'normal', wordBreak: 'break-all' }
+                    : undefined,
+                  children: entry.id === wantModel ? entry.id : shortModel(entry.id)
+                })
               ]
             })
           }),
