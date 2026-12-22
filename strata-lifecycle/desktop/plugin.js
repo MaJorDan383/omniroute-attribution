@@ -245,15 +245,15 @@ function StrataChip({ ctx }) {
                     : (loadInFlight ? 'Loading…' : 'Load')
                 }),
                 jsx('span', {
-                  className: 'ml-2 truncate text-muted-foreground',
-                  children: shortModel(entry.id)
-                }),
-                entry.default
-                  ? jsx('span', {
-                    className: 'ml-2 text-[0.6875rem] text-muted-foreground',
-                    children: 'Hermes default'
-                  })
-                  : null
+                  // The pinned row (the model Hermes actually asks for) shows its full id
+                  // instead of the short label, so it is unambiguous which model is wired in.
+                  className: 'ml-2 text-muted-foreground'
+                    + (entry.default ? '' : ' truncate'),
+                  style: entry.default
+                    ? { minWidth: 0, whiteSpace: 'normal', wordBreak: 'break-all' }
+                    : undefined,
+                  children: entry.default ? entry.id : shortModel(entry.id)
+                })
               ]
             })
           }),
