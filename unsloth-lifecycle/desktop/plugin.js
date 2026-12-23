@@ -216,6 +216,8 @@ function UnslothChip({ ctx }) {
         asChild: true,
         children: jsx('button', {
           type: 'button',
+          // Native tooltip: the chip label is capped at 22ch, so show the full loaded id.
+          title: loaded.length ? loaded[0] : label(state),
           className: cn(
             'hermes-unsloth-chip inline-flex h-full items-center gap-1 px-1.5 text-[0.6875rem]',
             'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground',
@@ -247,6 +249,8 @@ function UnslothChip({ ctx }) {
             const rowBusy = rowResident ? busy : loadInFlight
             return jsx(DropdownMenuItem, {
               key: `model-${entry.id}`,
+              // Tooltip on the whole row: names are truncated to fit the menu width.
+              title: entry.id,
               disabled: rowDisabled,
               onSelect: () => {
                 if (rowDisabled) return
@@ -269,6 +273,7 @@ function UnslothChip({ ctx }) {
                 jsx('span', {
                   // The pinned row (the model Hermes actually asks for) shows its full id
                   // instead of the short label, so it is unambiguous which model is wired in.
+                  title: entry.id,
                   className: 'ml-2 text-muted-foreground'
                     + (entry.id === wantModel ? '' : ' truncate'),
                   style: entry.id === wantModel
