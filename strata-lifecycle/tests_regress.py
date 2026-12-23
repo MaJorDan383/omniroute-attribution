@@ -706,56 +706,85 @@ def test_turn_hooks() -> None:
     try:
         agent._TURN_SAW_STRATA.clear()
         agent._UNLOADED_TURNS.clear()
+        agent._SESSIONS_USING_STRATA.clear()
 
         agent.on_pre_api_request(provider="strata", base_url="http://127.0.0.1:18500/v1",
-                                 turn_id="t1", retry_count=0)
+                                 turn_id="t1", session_id="s1", retry_count=0)
         eq("hook/ensures-once", seen["ensure"], 1)
         eq("hook/syncs", seen["sync"], 1)
         eq("hook/no-unload-on-our-turn", seen["unload"], 0)
 
         # Same turn, now on another provider (a fallback): must NOT unload.
         agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t1",
-                                 retry_count=0)
+                                 session_id="s1", retry_count=0)
         eq("hook/no-unload-after-our-turn", seen["unload"], 0)
 
-        # A different, clean turn on another provider: exactly one unload.
+        # Another session (never used Strata) on another provider: must NOT unload.
         agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t2",
-                                 retry_count=0)
-        eq("hook/unloads-foreign-turn", seen["unload"], 1)
-        agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t2",
-                                 retry_count=0)
+                                 session_id="s2", retry_count=0)
+        eq("hook/no-unload-other-session", seen["unload"], 0)
+        agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t2b",
+                                 session_id="s2", retry_count=0)
+        eq("hook/no-unload-other-session-later", seen["unload"], 0)
+
+        # The Strata session switching to another provider: exactly one unload.
+        agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t3",
+                                 session_id="s1", retry_count=0)
+        eq("hook/unloads-session-after-switch", seen["unload"], 1)
+        agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t3",
+                                 session_id="s1", retry_count=0)
         eq("hook/unload-once-per-turn", seen["unload"], 1)
+        # Later turns of that session stay quiet until it uses Strata again.
+        agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t3b",
+                                 session_id="s1", retry_count=0)
+        eq("hook/no-unload-after-session-left", seen["unload"], 1)
 
         # A retry of a Strata turn skips the probe.
         before = seen["ensure"]
-        agent.on_pre_api_request(provider="strata", base_url=None, turn_id="t3", retry_count=1)
+        agent.on_pre_api_request(provider="strata", base_url=None, turn_id="t4",
+                                 session_id="s1", retry_count=1)
         eq("hook/retry-skips-probe", seen["ensure"], before)
 
         # unload_on_switch=false: nothing fires.
         settings["unload_on_switch"] = False
-        agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t4",
-                                 retry_count=0)
+        agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t5",
+                                 session_id="s1", retry_count=0)
         eq("hook/toggle-off", seen["unload"], 1)
 
         # No turn id: never track, never unload.
         settings["unload_on_switch"] = True
         agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="",
-                                 retry_count=0)
+                                 session_id="s1", retry_count=0)
         eq("hook/no-turn-no-unload", seen["unload"], 1)
 
-        # Trackers stay bounded.
+        # No session id: cannot tell which chat this is, so never unload.
+        agent.on_pre_api_request(provider="strata", base_url=None, turn_id="t6",
+                                 retry_count=0)
+        agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t6",
+                                 retry_count=0)
+        eq("hook/no-session-no-unload", seen["unload"], 1)
+
+        # Trackers stay bounded, the session map included.
         for i in range(400):
             agent.on_pre_api_request(provider="openai-codex", base_url=None,
-                                     turn_id=f"x{i}", retry_count=0)
+                                     turn_id=f"x{i}", session_id=f"y{i}", retry_count=0)
         check("hook/tracks-bounded", len(agent._TURN_SAW_STRATA) <= agent._MAX_TURN_TRACK,
               str(len(agent._TURN_SAW_STRATA)))
         check("hook/unloaded-bounded", len(agent._UNLOADED_TURNS) <= agent._MAX_TURN_TRACK,
               str(len(agent._UNLOADED_TURNS)))
+        agent._SESSIONS_USING_STRATA.clear()
+        for i in range(300):
+            agent._SESSIONS_USING_STRATA[f"sx{i}"] = True
+        agent._trim_turn_track_locked()
+        check("hook/sessions-bounded",
+              len(agent._SESSIONS_USING_STRATA) <= agent._MAX_TURN_TRACK,
+              str(len(agent._SESSIONS_USING_STRATA)))
     finally:
         (agent._settings, agent._api_key, agent._ensure_running, agent._schedule_unload,
          agent._schedule_background_sync) = original
         agent._TURN_SAW_STRATA.clear()
         agent._UNLOADED_TURNS.clear()
+        agent._SESSIONS_USING_STRATA.clear()
 
 
 # ── dashboard half ──────────────────────────────────────────────────────────

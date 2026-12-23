@@ -196,12 +196,16 @@ hooks into it.
 
 ## Unload on provider switch
 
-There is no `on_model_switch` hook, but `pre_api_request` carries the active `provider` and
-a `turn_id`. A turn that never touched Strata and is served by another provider triggers a
-background `POST /v1/unload`. A turn that *did* use Strata never unloads — otherwise the
-first fallback would yank the model out from under the same turn. While `strata-desktop.exe`
-runs it owns the runtime and its model, so the automatic unload is skipped (the app's own
-idle unload covers that case).
+There is no `on_model_switch` hook, but `pre_api_request` carries the active `provider`,
+`turn_id` and `session_id`. The automatic unload is **session-scoped**: a session that
+sent a Strata request is remembered, and only when *that* session then sends a turn on
+another provider does the plugin issue a background `POST /v1/unload` (clearing the mark).
+Changing the provider in another session or chat — one that never had Strata in use —
+does nothing, so it cannot evict the model a different chat is still using. A turn that
+*did* use Strata never unloads — otherwise the first fallback would yank the model out
+from under the same turn. A call with no `session_id` never triggers an unload. While
+`strata-desktop.exe` runs it owns the runtime and its model, so the automatic unload is
+skipped (the app's own idle unload covers that case).
 
 ## Failing loudly
 

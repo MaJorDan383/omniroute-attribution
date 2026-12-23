@@ -101,6 +101,10 @@ _BOUND_UNHEALTHY_UNTIL = 0.0
 _TURN_SAW_STRATA: dict[str, bool] = {}
 # dict, not set: trimming must evict OLDEST first.
 _UNLOADED_TURNS: dict[str, bool] = {}
+# session_id -> True while that session has Strata in use. The automatic unload fires only
+# when THIS session then sends a turn on another provider; another chat/session switching
+# its provider must not evict the model the Strata session is still using.
+_SESSIONS_USING_STRATA: dict[str, bool] = {}
 _MAX_TURN_TRACK = 128
 
 _SETTINGS_CACHE: tuple[object, dict] | None = None
@@ -1188,6 +1192,8 @@ def _trim_turn_track_locked() -> None:
         _TURN_SAW_STRATA.pop(next(iter(_TURN_SAW_STRATA)), None)
     while len(_UNLOADED_TURNS) > _MAX_TURN_TRACK:
         _UNLOADED_TURNS.pop(next(iter(_UNLOADED_TURNS)), None)
+    while len(_SESSIONS_USING_STRATA) > _MAX_TURN_TRACK:
+        _SESSIONS_USING_STRATA.pop(next(iter(_SESSIONS_USING_STRATA)), None)
 
 
 # ─────────────────────────── hooks ───────────────────────────
@@ -1335,16 +1341,22 @@ def on_pre_api_request(**kwargs) -> None:
         provider = str(settings.get("provider") or DEFAULT_PROVIDER)
         base_url = str(settings.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
         turn_id = str(kwargs.get("turn_id") or "")
+        session_id = str(kwargs.get("session_id") or "")
         key = _api_key(str(settings.get("key_env") or DEFAULT_KEY_ENV))
 
         if not _provider_matches(kwargs.get("provider"), kwargs.get("base_url"), provider,
                                  base_url):
-            # A turn on another provider. Unload only if THIS turn never used Strata, so a
-            # mid-turn fallback cannot yank the model the same turn is about to retry on.
-            if settings.get("unload_on_switch") is not False and turn_id:
+            # A turn on another provider. Unload only when THIS turn never used Strata (so
+            # a mid-turn fallback cannot yank the model the same turn is about to retry on)
+            # AND this session is the one that had Strata in use. Changing the provider in
+            # another session or chat must not evict the model that session still uses.
+            if settings.get("unload_on_switch") is not False and turn_id and session_id:
                 fire = False
                 with _STATE_LOCK:
-                    if not _TURN_SAW_STRATA.get(turn_id, False) and turn_id not in _UNLOADED_TURNS:
+                    if (not _TURN_SAW_STRATA.get(turn_id, False)
+                            and session_id in _SESSIONS_USING_STRATA
+                            and turn_id not in _UNLOADED_TURNS):
+                        _SESSIONS_USING_STRATA.pop(session_id, None)
                         _UNLOADED_TURNS[turn_id] = True
                         fire = True
                     _trim_turn_track_locked()
@@ -1356,6 +1368,8 @@ def on_pre_api_request(**kwargs) -> None:
             if turn_id:
                 _TURN_SAW_STRATA[turn_id] = True
                 _UNLOADED_TURNS.pop(turn_id, None)
+            if session_id:
+                _SESSIONS_USING_STRATA[session_id] = True
             _trim_turn_track_locked()
         if kwargs.get("retry_count") not in (0, None):
             # A retry already has a warm (or known-dead) server; skip the probe.
