@@ -785,7 +785,8 @@ def test_dashboard() -> None:
         cli_calls.append(list(args))
         if args[:2] == ["models", "list"]:
             return True, {"models": [{"id": "qwen4-35b-a3b-balanced"},
-                                     {"id": "qwen4-35b-a3b-compact"}]}
+                                     {"id": "qwen4-35b-a3b-compact"},
+                                     {"id": "llama-3-8b-instruct"}]}
         return True, {"models": []}
 
     api._launcher = lambda: types.SimpleNamespace(
@@ -803,7 +804,7 @@ def test_dashboard() -> None:
     eq("dash/status-down-ok-flag", st["ok"], True)
     eq("dash/status-effective-base-url", st.get("effective_base_url"), "http://127.0.0.1:18500/v1")
     eq("dash/status-model-row", [m["id"] for m in st["models"]],
-       ["qwen4-35b-a3b-balanced", "qwen4-35b-a3b-compact"])
+       ["qwen4-35b-a3b-balanced", "llama-3-8b-instruct"])
     check("dash/status-has-diagnostics", isinstance(st.get("diagnostics"), dict))
     # Installed list is cached: a second status() must not spawn the CLI again.
     calls_before = len(cli_calls)

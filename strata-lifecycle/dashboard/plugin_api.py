@@ -477,22 +477,43 @@ def _installed_ids(settings: dict) -> list[str]:
     return _INSTALLED_CACHE
 
 
+# Strata's tier run configs per model (``strata models update --help`` names Compact,
+# Balanced and Ultra for Qwen4-35B-A3B).
+_TIER_TAGS = ("compact", "balanced", "ultra")
+
+
+def _model_family(mid: str) -> str:
+    """The model id without its trailing Strata tier tag: 'qwen4-35b-a3b-compact' -> 'qwen4-35b-a3b'.
+
+    Strata ships one model as per-tier run configs, so ``strata models list`` returns the
+    same model once per tier. Only the declared id is what Hermes requests, so a tier
+    sibling is not a separate model row -- listing both made the one model appear twice.
+    """
+    text = str(mid or "").strip().lower()
+    head, sep, tail = text.rpartition("-")
+    if sep and head and tail in _TIER_TAGS:
+        return head
+    return text
+
+
 def _catalogue(loaded_model: str, default_model: str, installed=("",)) -> list[dict]:
-    """Models the chip can load: all of Strata's installed models plus what Hermes declares.
+    """Models the chip can load: what Hermes declares plus Strata's distinct installed models.
 
     Declared provider ids come first (they work with Strata closed); then every installed
-    model (``strata models list``), so the list is the full set Strata can serve -- not just
-    the one Hermes's provider row was synced to. Non-chat entries are filtered out.
-    ``resident`` marks the model currently loaded; the chip makes that row a status line and
-    every other row a Load button.
+    model (``strata models list``) that is not a tier sibling of a declared one, so the
+    list covers models Strata can serve beyond the synced id without showing the same
+    model twice (see ``_model_family``). A loaded model is always listed so its row can
+    offer Unload. Non-chat entries are filtered out. ``resident`` marks the model currently
+    loaded; the chip makes that row a status line and every other row a Load button.
     """
     prov = _provider_block()
     declared = _declared_model_ids(prov)
     if default_model and default_model not in declared:
         declared = [default_model] + declared
+    families = {_model_family(mid) for mid in declared}
     ordered = list(declared)
     for mid in installed:
-        if mid and mid not in ordered:
+        if mid and mid not in ordered and _model_family(mid) not in families:
             ordered.append(mid)
     if loaded_model and loaded_model not in ordered:
         ordered.append(loaded_model)

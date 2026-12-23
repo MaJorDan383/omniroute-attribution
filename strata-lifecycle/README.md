@@ -170,13 +170,17 @@ letting every turn be refused for an unexplained reason.
 One chip in `statusBar.right`: `Strata <model>`, `Strata idle`, `Strata off`, or
 `Strata ?` when its backend is unreachable. Its menu has two parts:
 
-- **Models** — every model Strata has installed (`strata models list`, cached 30 s) plus
-  whatever `providers.strata` declares, listed in full. Each row carries the action for
-  that model: the loaded model's row is **Unload** (`POST /v1/unload`, freeing VRAM now,
-  whoever owns the runtime); every other row is **Load** (`POST /v1/load` for that id,
-  which starts Strata headlessly first if nothing is running). The working row spins, and a
-  phase line below reports `Starting Strata…` → `Waiting for Strata…` →
-  `Loading <model>…`. There is no separate Load/Unload control anywhere else in the menu.
+- **Models** — every distinct model Strata has installed (`strata models list`, cached 30 s)
+  plus whatever `providers.strata` declares. Tier run configs of the same model
+  (`-compact`, `-balanced`, `-ultra`) collapse into the declared row, so the one model is
+  listed once, not once per tier; a different installed model still gets its own row. Each
+  row carries the action for that model: the loaded model's row is **Unload** (`POST
+  /v1/unload`, freeing VRAM now, whoever owns the runtime); every other row is **Load**
+  (`POST /v1/load` for that id, which starts Strata headlessly first if nothing is
+  running). The working row spins, and a phase line below reports `Starting Strata…` →
+  `Waiting for Strata…` → `Loading <model>…`. A row's tooltip carries the full model id
+  (the row label itself is truncated to one line). There is no separate Load/Unload
+  control anywhere else in the menu.
 - **Unload when a turn uses another provider** — toggles `unload_on_switch`. The automatic
   path stays gated on app ownership; the manual Unload does not, because freeing memory is
   the point.
