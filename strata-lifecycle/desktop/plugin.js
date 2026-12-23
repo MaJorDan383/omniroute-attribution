@@ -197,6 +197,8 @@ function StrataChip({ ctx }) {
         asChild: true,
         children: jsx('button', {
           type: 'button',
+          // Native tooltip: the chip label is capped at 22ch, so show the full loaded id.
+          title: state.loaded && state.loaded.length ? state.loaded[0] : label(state),
           className: cn(
             'hermes-strata-chip inline-flex h-full items-center gap-1 px-1.5 text-[0.6875rem]',
             'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground',
@@ -226,6 +228,8 @@ function StrataChip({ ctx }) {
             const rowBusy = rowResident ? busy : loadInFlight
             return jsx(DropdownMenuItem, {
               key: `model-${entry.id}`,
+              // Tooltip on the whole row: names are truncated to fit the menu width.
+              title: entry.id,
               disabled: rowDisabled,
               onSelect: () => {
                 if (rowDisabled) return
@@ -247,6 +251,7 @@ function StrataChip({ ctx }) {
                 jsx('span', {
                   // The pinned row (the model Hermes actually asks for) shows its full id
                   // instead of the short label, so it is unambiguous which model is wired in.
+                  title: entry.id,
                   className: 'ml-2 text-muted-foreground'
                     + (entry.default ? '' : ' truncate'),
                   style: entry.default
