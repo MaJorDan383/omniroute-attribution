@@ -1,5 +1,5 @@
 name: strata-lifecycle
-version: "1.4.2"
+version: "1.4.3"
 description: "Keep Strata's served model in the Hermes picker and start the local Strata runtime on demand when nothing is listening."
 license: "MIT"
 platforms: ["windows"]
