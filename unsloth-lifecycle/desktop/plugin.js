@@ -271,15 +271,10 @@ function UnslothChip({ ctx }) {
                       : rowDrop ? 'Load (downloads)' : 'Load')
                 }),
                 jsx('span', {
-                  // The pinned row (the model Hermes actually asks for) shows its full id
-                  // instead of the short label, so it is unambiguous which model is wired in.
+                  // Single-line, truncated like every row; the tooltip carries the full id.
                   title: entry.id,
-                  className: 'ml-2 text-muted-foreground'
-                    + (entry.id === wantModel ? '' : ' truncate'),
-                  style: entry.id === wantModel
-                    ? { minWidth: 0, whiteSpace: 'normal', wordBreak: 'break-all' }
-                    : undefined,
-                  children: entry.id === wantModel ? entry.id : shortModel(entry.id)
+                  className: 'ml-2 truncate text-muted-foreground',
+                  children: shortModel(entry.id)
                 })
               ]
             })
