@@ -361,11 +361,15 @@ custom`) is the only proof the local server answered.
 
 ## Unload on provider switch
 
-There is no `on_model_switch` hook in Hermes, but `pre_api_request` carries both the
-active `provider` and a `turn_id` on every call. That is enough:
+There is no `on_model_switch` hook in Hermes, but `pre_api_request` carries the active
+`provider`, a `turn_id` and a `session_id` on every call. That is enough:
 
-- A turn that **never** touched Unsloth and is being served by another provider triggers
-  a background `POST /api/inference/unload` for whatever Studio has resident.
+- **Session-scoped.** A session that sent an Unsloth request is remembered, and only when
+  *that* session then sends a turn on another provider does the plugin run a background
+  `POST /api/inference/unload` for whatever Studio has resident (and clear the mark).
+  Changing the provider in a different session or chat — one that never had Unsloth in
+  use — does not unload, so a resident model another chat is using stays loaded. A turn
+  with no `session_id` never triggers an unload.
 - A turn that **did** use Unsloth — including a mid-turn fallback where Unsloth failed and
   another provider answered — never unloads. Without that guard, the first fallback would
   yank the model out from under the same turn.

@@ -154,34 +154,62 @@ ul._schedule_unload = lambda *a, **k: scheduled.append(1)
 ul._desktop_app_pid = lambda *a, **k: (probes.append(1), 0)[1]
 ul._TURN_SAW_UNSLOTH.clear()
 ul._UNLOADED_TURNS.clear()
+ul._SESSIONS_USING_UNSLOTH.clear()
 
 OTHER = ("commandcode", "https://api.commandcode.ai/provider/v1")
 for i in range(300):
-    ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id=f"t{i}", retry_count=0)
+    ul._SESSIONS_USING_UNSLOTH[f"s{i}"] = True
+    ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id=f"t{i}",
+                          session_id=f"s{i}", retry_count=0)
 
 check("one unload scheduled per distinct turn", len(scheduled) == 300, f"{len(scheduled)}")
 check("trackers stay bounded at 128", len(ul._UNLOADED_TURNS) == ul._MAX_TURN_TRACK,
       f"{len(ul._UNLOADED_TURNS)} vs {ul._MAX_TURN_TRACK}")
+check("switching sessions are released", ul._SESSIONS_USING_UNSLOTH == {},
+      f"{len(ul._SESSIONS_USING_UNSLOTH)} left")
 # The desktop-app probe costs a process-table walk; it belongs in the background
 # thread, not on every cross-provider turn.
 check("no process probe on the turn path", len(probes) == 0, f"{len(probes)} probes")
 
 scheduled.clear()
-ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="tB", retry_count=0)
-ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="tB", retry_count=1)
+ul._SESSIONS_USING_UNSLOTH["sB"] = True
+ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="tB", session_id="sB",
+                      retry_count=0)
+ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="tB", session_id="sB",
+                      retry_count=1)
 check("repeat call in one turn does not re-unload", len(scheduled) == 1, f"{len(scheduled)}")
 
 scheduled.clear()
+ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="tC",
+                      session_id="other-session", retry_count=0)
+check("another session switching provider does not unload", len(scheduled) == 0,
+      f"{len(scheduled)}")
+
+scheduled.clear()
 ul._TURN_SAW_UNSLOTH["tA"] = True
+ul._SESSIONS_USING_UNSLOTH["sA"] = True
 ul.on_pre_api_request(provider="nous", base_url="https://api.nousresearch.com",
-                      turn_id="tA", retry_count=0)
+                      turn_id="tA", session_id="sA", retry_count=0)
 # A mid-turn fallback (Unsloth failed, Nous answered) must not yank the model the same
 # turn may still retry on Unsloth.
 check("same-turn fallback does not unload", len(scheduled) == 0, f"{len(scheduled)}")
 
 scheduled.clear()
-ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="", retry_count=0)
+ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="", session_id="sA",
+                      retry_count=0)
 check("turn without an id is skipped", len(scheduled) == 0)
+
+scheduled.clear()
+ul.on_pre_api_request(provider=OTHER[0], base_url=OTHER[1], turn_id="tD", retry_count=0)
+check("sessionless turn is skipped", len(scheduled) == 0, f"{len(scheduled)}")
+
+ul._SESSIONS_USING_UNSLOTH.clear()
+for i in range(300):
+    ul._SESSIONS_USING_UNSLOTH[f"q{i}"] = True
+ul._trim_turn_track_locked()
+check("session tracker bounded at 128", len(ul._SESSIONS_USING_UNSLOTH) == ul._MAX_TURN_TRACK,
+      f"{len(ul._SESSIONS_USING_UNSLOTH)} vs {ul._MAX_TURN_TRACK}")
+ul._SESSIONS_USING_UNSLOTH.clear()
 
 print("\n== the desktop-app guard runs in the background thread ==")
 # Restore the real scheduler here: this section exercises the thread it spawns, so the
