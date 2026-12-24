@@ -95,6 +95,47 @@ def remember_route(key: str, route: dict) -> None:
     with _ROUTES_LOCK:
         _evict_locked()
         _ROUTES[key] = route
+        # Session-scoped latest route for the live composer chip. The per-turn _ROUTES
+        # entry is claimed (removed) by the attribution footer at turn end; this map is
+        # deliberately NOT claimed, so the last decided upstream stays available until a
+        # newer combo call overwrites it. pop+reinsert keeps dict order most-recent-first.
+        sid = str(key or "").split("|", 1)[0]
+        if sid:
+            if len(_SESSION_LATEST) >= _SESSION_LATEST_MAX and sid not in _SESSION_LATEST:
+                for stale in list(_SESSION_LATEST)[: _SESSION_LATEST_MAX // 4]:
+                    _SESSION_LATEST.pop(stale, None)
+            _SESSION_LATEST.pop(sid, None)
+            _SESSION_LATEST[sid] = dict(route, turn=key)
+
+
+# Session -> most recent route dict (see remember_route). Separate from the claimable
+# per-turn map so the live readout survives the footer's end-of-turn claim.
+_SESSION_LATEST: dict[str, dict] = {}
+_SESSION_LATEST_MAX = 256
+
+
+def latest_route(session_id: str | None = None) -> dict | None:
+    """Most recently decided route for *session_id*, or the global latest when omitted.
+
+    Read-only: unlike :func:`claim_route`, this never removes an entry (the attribution
+    footer owns the per-turn claim). Returns ``None`` when no combo route has been seen,
+    or when the loaded capture module predates this store (the router then signals a
+    gateway restart).
+    """
+    with _ROUTES_LOCK:
+        if session_id:
+            route = _SESSION_LATEST.get(str(session_id))
+            return dict(route) if route else None
+        if not _SESSION_LATEST:
+            return None
+        sid = next(reversed(_SESSION_LATEST))
+        return dict(_SESSION_LATEST[sid])
+
+
+def all_latest_routes() -> dict[str, dict]:
+    """Snapshot of every session's latest route (diagnostics / id matching)."""
+    with _ROUTES_LOCK:
+        return {sid: dict(route) for sid, route in _SESSION_LATEST.items()}
 
 
 def route_for(key: str) -> dict | None:

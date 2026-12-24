@@ -1,7 +1,5 @@
 name: omniroute-attribution
-version: "0.2.0"
-description: Append the resolved model and provider to replies OmniRoute served via a combo
-provides_hooks:
-  - transform_llm_output
+version: "0.3.1"
+description: Show live in the composer the upstream OmniRoute routed a combo to
 provides_middleware:
   - llm_execution

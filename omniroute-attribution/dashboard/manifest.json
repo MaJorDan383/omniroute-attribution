@@ -1,0 +1,11 @@
+{
+  "name": "omniroute-attribution",
+  "label": "OmniRoute Live Route",
+  "description": "Shows the upstream provider/model OmniRoute actually routed the current combo to, live in the composer.",
+  "icon": "Shuffle",
+  "version": "0.3.1",
+  "api": "plugin_api.py",
+  "tab": {
+    "hidden": true
+  }
+}

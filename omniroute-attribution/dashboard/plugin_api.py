@@ -1,0 +1,132 @@
+"""OmniRoute Attribution — dashboard/backend half.
+
+Mounted at ``/api/plugins/omniroute-attribution/*`` (manifest.json -> ``"api"``).
+
+The agent half (``../__init__.py``) owns the llm_execution middleware and the
+transform_llm_output footer. The route *data* is captured by the shared, stdlib-only
+``route_capture.py`` that lives in the sibling ``model-providers/omniroute-vendors``
+plugin and is loaded under the stable module name ``hermes_omniroute_route``. The httpx
+response/SSE hooks there record the upstream OmniRoute chose as soon as response headers
+(or the first streamed model chunk) arrive.
+
+This router exposes that live decision to the desktop composer chip
+(``../desktop/plugin.js``). It is deliberately read-only and cheap: one in-memory dict
+lookup, no network and no config parse per poll.
+
+Routes
+------
+- ``GET /active-route?session=``  latest decided route for a session, or global latest
+
+The gateway process mounts both this router and the agent hooks, so they share the
+``hermes_omniroute_route`` module instance (and its ``_ROUTES`` / ``_SESSION_LATEST``
+state). A gateway that started before the session-latest store existed serves the old
+module without ``latest_route``; we report ``restart_required`` and an empty route rather
+than erroring, so the chip stays hidden until the restart that loads the new capture code.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+from fastapi import APIRouter
+
+router = APIRouter()
+
+_PLUGIN_ID = "omniroute-attribution"
+_SHARED_NAME = "hermes_omniroute_route"
+
+_PLUGIN_DIR = Path(__file__).resolve().parent.parent          # omniroute-attribution/
+_PLUGINS_DIR = _PLUGIN_DIR.parent                              # plugins/
+_ROUTE_CAPTURE = (
+    _PLUGINS_DIR / "model-providers" / "omniroute-vendors" / "route_capture.py"
+)
+
+
+def _route_capture():
+    """The live shared capture module, or None.
+
+    Prefer the instance the agent half already loaded (same process, same sys.modules
+    name) so we read the in-flight ``_ROUTES``/``_SESSION_LATEST`` the httpx hook writes.
+    Only fall back to a fresh by-path import when the agent half never loaded it (e.g. a
+    dashboard-only mount); that fresh module has no live routes, which degrades to empty.
+    """
+    mod = sys.modules.get(_SHARED_NAME)
+    if mod is not None:
+        return mod
+    if not _ROUTE_CAPTURE.exists():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(_SHARED_NAME, _ROUTE_CAPTURE)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[_SHARED_NAME] = module
+        spec.loader.exec_module(module)
+        return module
+    except Exception:  # health: a broken optional half must never break the plugin mount
+        return sys.modules.get(_SHARED_NAME)
+
+
+def _format_label(provider: str, model: str) -> str:
+    """Compact ``provider / model`` readout, dropping a repeated provider prefix."""
+    provider = (provider or "").strip()
+    model = (model or "").strip()
+    if not provider:
+        return model
+    if not model:
+        return provider
+    if model.startswith(provider + "/"):
+        return model
+    return provider + "/" + model
+
+
+@router.get("/active-route")
+def active_route(session: str = ""):
+    """The most recently decided OmniRoute combo route for the focused/global session.
+
+    ``session`` is optional: the desktop chip can pass one or more runtime/durable session
+    ids (comma separated) for exact matching. With no usable match we return the global
+    latest, which is the active foreground combo for a single-user desktop.
+    """
+    rc = _route_capture()
+    if rc is None:
+        return {"ok": True, "route": None}
+
+    latest = getattr(rc, "latest_route", None)
+    if latest is None:
+        # Old capture module still imported in this long-running gateway; the new
+        # session store + read API land on the next gateway restart.
+        return {"ok": True, "route": None, "restart_required": True}
+
+    wanted = {s.strip() for s in str(session or "").split(",") if s.strip()}
+    route = None
+    try:
+        if wanted:
+            all_routes = getattr(rc, "all_latest_routes", None)
+            routes = all_routes() if callable(all_routes) else {}
+            for sid in wanted:
+                if sid in routes:
+                    route = routes[sid]
+                    break
+        if route is None:
+            route = latest(None)
+    except Exception:
+        route = None
+
+    if not route:
+        return {"ok": True, "route": None}
+
+    provider = str(route.get("provider") or "").strip()
+    model = str(route.get("model") or "").strip()
+    label = _format_label(provider, model)
+    return {
+        "ok": True,
+        "route": {
+            "provider": provider,
+            "model": model,
+            "label": ("\u25c6 " + label) if label else "",
+            "source": str(route.get("source") or ""),
+        },
+    }

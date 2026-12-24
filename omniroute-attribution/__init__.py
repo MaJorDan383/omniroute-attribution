@@ -1,4 +1,4 @@
-"""Append the resolved model + provider to replies OmniRoute routed via a combo.
+"""Show, live in the composer, the upstream OmniRoute routed a combo to.
 
 OmniRoute's `auto/*` (and `Hand Picked`) combos pick an upstream model per request,
 so a reply to `auto/best-coding` may actually be served by `nvidia`. The request
@@ -16,18 +16,14 @@ capture is keyed by a per-request marker instead of a thread-local, and it reads
 the served model out of the stream body when the headers are absent. See
 `route_capture.py` in `model-providers/omniroute-vendors/`.
 
-This plugin turns that into a footer on the final reply:
+`llm_execution` middleware stamps the outgoing request with `x-hermes-route-key`
+and clears the turn's stale route. The capture records the decided upstream into a
+session-scoped latest-route store, and the desktop half (dashboard/plugin_api.py
++ desktop/plugin.js) polls it to show a small readout before the composer's main
+model picker — only in sessions whose main model is an OmniRoute combo.
 
-    ◆ nvidia / minimaxai/minimax-m3.1-flash
-
-* `llm_execution` middleware stamps the outgoing request with
-  `x-hermes-route-key` and clears the turn's stale route.
-* `transform_llm_output` runs at the end of the turn — after the stream has been
-  consumed — and appends the footer once.
-
+No end-of-turn footer is appended anymore; the composer readout replaces it.
 Only combo-routed turns are annotated; a pinned model already names itself.
-The rewrite is append-only so streamed deltas stay a valid prefix of the final text
-(no `hold_stream`, which would disable streaming for the whole profile).
 """
 
 from __future__ import annotations
@@ -173,36 +169,7 @@ def _is_combo_model(model_id: str) -> bool:
     return model_id.split("/", 1)[0] == "auto"
 
 
-def _vendor_for(served_model: str) -> str:
-    """The upstream vendor a served model id belongs to, when unambiguous."""
-    known = _catalog()
-    if known is None:
-        return ""
-    try:
-        vendor, _catalog_id = known.resolve_vendor(served_model)
-    except Exception:
-        return ""
-    vendor = str(vendor or "").strip()
-    return "" if vendor.lower() == "combo" else vendor
 
-
-def _footer_for(route: dict) -> str:
-    """`◆ nvidia / minimaxai/x` from a captured route."""
-    provider = str(route.get("provider") or "").strip()
-    model = str(route.get("model") or "").strip()
-    if not model:
-        return ""
-    if not provider:
-        # Streamed replies name only the model; the catalog knows who serves it.
-        provider = _vendor_for(model)
-    # OmniRoute names the served model with the upstream's own namespace
-    # (`openrouter/free`, `baidu/ernie:free`). When it matches the provider, drop the
-    # repeated prefix; otherwise the model is the whole answer.
-    if provider and model.startswith(provider + "/"):
-        model = model[len(provider) + 1:]
-    if provider and model:
-        return f"◆ {provider} / {model}"
-    return f"◆ {model}"
 
 
 # ── Plugin registration ────────────────────────────────────────────────────
@@ -246,40 +213,8 @@ def on_llm_execution(**kwargs):
     return next_call(request)
 
 
-def on_transform_output(**kwargs):
-    """Append this turn's attribution footer to the final text."""
-    response_text = kwargs.get("response_text")
-    if not isinstance(response_text, str) or not response_text.strip():
-        return None
 
-    capture = _capture_module()
-    key = _turn_key(kwargs)
-    if capture is None or not key:
-        return None
-
-    requested = str(kwargs.get("model") or "").strip()
-    if requested and not _is_combo_model(requested):
-        return None
-
-    route = capture.claim_route(key)
-    if not route:
-        return None
-
-    served = str(route.get("model") or "").strip()
-    if not served or served.lower() in ("keepalive", "auto"):
-        return None
-    # A router that echoes the requested id told us nothing.
-    if requested and (served.lower() == requested.lower() or requested.lower().endswith("/" + served.lower())):
-        return None
-
-    footer = _footer_for(route)
-    if not footer or footer in response_text:
-        return None
-
-    separator = "" if response_text.endswith("\n") else "\n\n"
-    return f"{response_text}{separator}{footer}"
 
 
 def register(ctx):
     ctx.register_middleware("llm_execution", on_llm_execution)
-    ctx.register_hook("transform_llm_output", on_transform_output)
