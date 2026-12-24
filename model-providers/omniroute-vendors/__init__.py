@@ -99,17 +99,20 @@ def _build_profiles(cat):
     """
     offline = _safe(lambda: cat.catalog_offline(), None)
     vendors = dict((offline.vendors() if offline is not None else {}) or {})
-    # A row is built ONCE, here at import, while the catalog refreshes live. A vendor
-    # OmniRoute gained after this process started therefore had no row at all — its
-    # models stayed invisible until the next gateway restart even though
-    # `fetch_models()` reads them live. Keep a row for every known vendor with
-    # whatever the snapshot holds; `fetch_models()` fills each one live at picker
-    # open, and a vendor the router no longer serves resolves to an empty row.
-    for vendor in _KNOWN_VENDORS:
-        vendors.setdefault(vendor, [])
     # One snapshot object, read once: calling `cat.catalog()` inside the per-model loop
     # below re-entered the network fetch (measured 2.1s of a 3.2s boot with the router down).
     models_by_id = offline.models if offline is not None else {}
+    # Seed the static vendor tuple ONLY on a cold install that has never read a catalog
+    # (no on-disk snapshot and no models). Those bootstrap rows let `fetch_models()`
+    # live-read the router on the first picker open. Once OmniRoute has served any catalog,
+    # the live/snapshot vendor set is the sole authority: force-adding every known vendor
+    # here kept rows alive for upstreams the router dropped (cline, github, kiro, mistral,
+    # routeway, xkiro, cloudflare-playground, …), which render as empty
+    # "paste HERMES_CUSTOM_OM_API_KEY" rows with no model to pick. Vendors OmniRoute adds
+    # appear from the snapshot without being in the static tuple.
+    if not vendors and not models_by_id:
+        for vendor in _KNOWN_VENDORS:
+            vendors.setdefault(vendor, [])
 
     profiles = []
     for vendor, model_ids in sorted(vendors.items()):
