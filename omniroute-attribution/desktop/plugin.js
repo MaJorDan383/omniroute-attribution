@@ -2,8 +2,9 @@
  * OmniRoute Attribution — composer live-route readout (desktop half).
  *
  * Shows the upstream provider/model OmniRoute actually routed the current combo to,
- * in the composer's right-aligned trailing cluster, next to the default model
- * field, in a smaller mono readout:
+ * as the last item in the composer's left menu cluster, so its right end (the ◆)
+ * aligns with the beginning of the composer-model-row cluster, in a smaller mono
+ * readout:
  *
  *     nvidia/moonshotai/kimi-k3.1-pro ◆
  *
@@ -68,7 +69,6 @@ function OmniRouteLive({ ctx }) {
       display: 'inline-flex',
       alignItems: 'center',
       gap: '0.25rem',
-      marginRight: '0.35rem',
       pointerEvents: 'none',
       userSelect: 'none',
       whiteSpace: 'nowrap',
@@ -91,11 +91,11 @@ export default {
   register(ctx) {
     ctx.register({
       id: 'composer-live-route',
-      area: COMPOSER_AREAS.actions,
-      // First among actions contributions (hermes-live uses order 45), so the
-      // readout sits at the left edge of the right-aligned trailing cluster,
-      // before the reasoning/effort and send controls.
-      order: 10,
+      area: COMPOSER_AREAS.leading,
+      // Last among leading contributions (peripheral-vision uses order 10), so
+      // the readout is the rightmost item in the menu cluster and its ◆ end
+      // aligns with the beginning of the composer-model-row cluster.
+      order: 20,
       render: () => jsx(OmniRouteLive, { ctx }),
     })
   },
