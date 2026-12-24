@@ -2,12 +2,13 @@
  * OmniRoute Attribution — composer live-route readout (desktop half).
  *
  * Shows the upstream provider/model OmniRoute actually routed the current combo to,
- * immediately before the composer's main model selector, in a smaller mono readout:
+ * in the composer's right-aligned trailing cluster, next to the default model
+ * field, in a smaller mono readout:
  *
- *     ◆ nvidia/moonshotai/kimi-k3.1-pro
+ *     nvidia/moonshotai/kimi-k3.1-pro ◆
  *
  * Built entirely on the @hermes/plugin-sdk contribution model: registers into the
- * composer's leading slot (COMPOSER_AREAS.leading), polls this plugin's own backend
+ * composer's actions slot (COMPOSER_AREAS.actions), polls this plugin's own backend
  * namespace with React Query (ctx.rest -> /api/plugins/omniroute-attribution/*), and
  * renders with jsx() + theme variables. No hand-rolled DOM injection.
  *
@@ -54,8 +55,9 @@ function OmniRouteLive({ ctx }) {
   })
 
   const route = query.data && query.data.route
-  const label = route && route.label ? String(route.label) : ''
-  if (!isCombo || !label) return null
+  // Backend label leads with "◆ provider/model"; show the text first, diamond after.
+  const text = route && route.label ? String(route.label).replace(/^◆\s*/, '').trim() : ''
+  if (!isCombo || !text) return null
 
   return jsx('span', {
     className: 'omniroute-live-route',
@@ -79,7 +81,7 @@ function OmniRouteLive({ ctx }) {
       color: 'var(--ui-text-quaternary, var(--ui-text-secondary, currentColor))',
       opacity: 0.92,
     },
-    children: label,
+    children: text + ' ◆',
   })
 }
 
@@ -89,10 +91,11 @@ export default {
   register(ctx) {
     ctx.register({
       id: 'composer-live-route',
-      area: COMPOSER_AREAS.leading,
-      // After peripheral-vision's leading contribution (order 10) and the core model
-      // pill, so the readout sits next to the main model picker description.
-      order: 20,
+      area: COMPOSER_AREAS.actions,
+      // Right-aligned trailing cluster (justify-end), last among actions
+      // contributions (hermes-live uses order 45), so the readout sits next to the
+      // default model field at the right end of the composer.
+      order: 50,
       render: () => jsx(OmniRouteLive, { ctx }),
     })
   },
