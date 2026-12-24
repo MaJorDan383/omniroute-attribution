@@ -92,10 +92,10 @@ export default {
     ctx.register({
       id: 'composer-live-route',
       area: COMPOSER_AREAS.actions,
-      // Right-aligned trailing cluster (justify-end), last among actions
-      // contributions (hermes-live uses order 45), so the readout sits next to the
-      // default model field at the right end of the composer.
-      order: 50,
+      // First among actions contributions (hermes-live uses order 45), so the
+      // readout sits at the left edge of the right-aligned trailing cluster,
+      // before the reasoning/effort and send controls.
+      order: 10,
       render: () => jsx(OmniRouteLive, { ctx }),
     })
   },
