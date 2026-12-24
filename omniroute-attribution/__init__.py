@@ -112,9 +112,9 @@ def _catalog():
 def _turn_key(kwargs) -> str:
     """The marker for this turn, or "" when it has no identity.
 
-    Built only from the turn id: `transform_llm_output` is never given an API
-    request id, so keying on that would make the two sides disagree and silently
-    drop every footer.
+    Built only from the turn id and session id: the httpx hook reads the marker
+    back off ``response.request.headers`` on whatever thread the request runs on,
+    so both sides must build the identical string.
     """
     capture = _capture_module()
     turn = str(kwargs.get("turn_id") or "").strip()

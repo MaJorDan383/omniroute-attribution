@@ -89,12 +89,32 @@ function OmniRouteLive({ ctx }) {
       if (el.textContent !== display) el.textContent = display
     }
     sync()
-    // Re-attach if React re-creates the model row.
-    const observer = new MutationObserver(sync)
+    // Re-attach only when the model row or our own span changes; observing every
+    // DOM mutation in the app would re-sync on each streamed token.
+    const observer = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        const touched = [...(m.addedNodes || []), ...(m.removedNodes || [])]
+        if (
+          touched.some(
+            (n) =>
+              n &&
+              (n.dataset?.slot === 'composer-model-row' ||
+                n.classList?.contains(READOUT_CLASS)),
+          )
+        ) {
+          sync()
+          break
+        }
+      }
+    })
     if (typeof document !== 'undefined' && document.body) {
       observer.observe(document.body, { childList: true, subtree: true })
     }
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      // Never leave a stale readout behind when the plugin unmounts.
+      document.querySelector('.' + READOUT_CLASS)?.remove()
+    }
   }, [display])
 
   // Placement is DOM-driven; the contribution only mounts the data/effect logic.

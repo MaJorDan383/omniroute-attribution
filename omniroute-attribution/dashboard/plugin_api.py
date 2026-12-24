@@ -2,12 +2,12 @@
 
 Mounted at ``/api/plugins/omniroute-attribution/*`` (manifest.json -> ``"api"``).
 
-The agent half (``../__init__.py``) owns the llm_execution middleware and the
-transform_llm_output footer. The route *data* is captured by the shared, stdlib-only
-``route_capture.py`` that lives in the sibling ``model-providers/omniroute-vendors``
-plugin and is loaded under the stable module name ``hermes_omniroute_route``. The httpx
-response/SSE hooks there record the upstream OmniRoute chose as soon as response headers
-(or the first streamed model chunk) arrive.
+The agent half (``../__init__.py``) owns the ``llm_execution`` middleware that
+stamps each combo request with a route key so the shared, stdlib-only
+``route_capture.py`` (in the sibling ``model-providers/omniroute-vendors``
+plugin, loaded under the stable module name ``hermes_omniroute_route``) can key
+its httpx response/SSE hooks to that turn and record the upstream OmniRoute
+chose into a session-scoped latest-route store.
 
 This router exposes that live decision to the desktop composer chip
 (``../desktop/plugin.js``). It is deliberately read-only and cheap: one in-memory dict
