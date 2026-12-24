@@ -69,6 +69,9 @@ function OmniRouteLive({ ctx }) {
       display: 'inline-flex',
       alignItems: 'center',
       gap: '0.25rem',
+      // Push to the right edge of the menu flex container so the ◆ end aligns
+      // with the beginning of the composer-model-row cluster.
+      marginLeft: 'auto',
       pointerEvents: 'none',
       userSelect: 'none',
       whiteSpace: 'nowrap',
