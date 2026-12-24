@@ -1,5 +1,5 @@
 name: omniroute-attribution
-version: "0.3.5"
+version: "0.3.6"
 description: Show live in the composer the upstream OmniRoute routed a combo to
 provides_middleware:
   - llm_execution
