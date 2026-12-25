@@ -1,8 +1,0 @@
-{
-  "name": "btc-research-lab",
-  "label": "BTC Lab",
-  "description": "Live rule, research loop and the settings that drive them: pause/resume, risk, autoship, which model runs the research.",
-  "icon": "Graph",
-  "version": "1.1.0",
-  "api": "plugin_api.py"
-}
