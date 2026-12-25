@@ -7,16 +7,14 @@
  *
  *     nvidia/moonshotai/kimi-k3.1-pro ◆
  *
- * The SDK has no slot that renders inside the input grid cell next to
- * `composer-model-row` (menu and controls are separate grid cells, and the menu
- * column is shrink-to-fit), so the readout is inserted as a DOM sibling directly
- * before the model row. Data still comes from this plugin's own backend namespace
- * via React Query (ctx.rest -> /api/plugins/omniroute-attribution/*).
+ * No plugin slot lands inside the input grid cell next to `composer-model-row`, so
+ * the SDK contribution mounts a small hidden owner node and the effect manages the
+ * visible readout as a DOM sibling. The owner lives in `composer.leading`, which is
+ * part of the same composer subtree; the route data still comes from this plugin's
+ * backend namespace via `ctx.rest`.
  *
  * The readout only appears in sessions whose main model is an OmniRoute combo
  * (host.state.model starting with "auto/" — the same gate the backend capture uses).
- * The poll passes the focused session ids so the backend matches that chat's route,
- * falling back to the global latest when no exact session match exists.
  */
 
 import { COMPOSER_AREAS, host, useQuery, useValue } from '@hermes/plugin-sdk'
@@ -26,6 +24,7 @@ import { jsx } from 'react/jsx-runtime'
 const ID = 'omniroute-attribution'
 const POLL_MS = 1500
 const READOUT_CLASS = 'omniroute-live-route'
+const OWNER_CLASS = 'omniroute-live-route-owner'
 const READOUT_STYLE =
   'display:inline-flex;align-items:center;gap:0.25rem;pointer-events:none;' +
   'user-select:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' +
@@ -39,6 +38,15 @@ function modelIdOf(value) {
     return String(value.model || value.default || value.id || '')
   }
   return ''
+}
+
+function findModelRow() {
+  // Portal composer variant (this build): the model pill + effort chip live in
+  // `portal-composer-model-slot`. Fallback: the classic `composer-model-row`.
+  return (
+    document.querySelector('[data-slot="portal-composer-model-slot"]') ||
+    document.querySelector('[data-slot="composer-model-row"]')
+  )
 }
 
 function OmniRouteLive({ ctx }) {
@@ -64,61 +72,78 @@ function OmniRouteLive({ ctx }) {
   })
 
   const route = query.data && query.data.route
-  // Backend label leads with "◆ provider/model"; show the text first, diamond after.
   const text = route && route.label ? String(route.label).replace(/^◆\s*/, '').trim() : ''
   const display = isCombo && text ? text + ' ◆' : ''
 
   useEffect(() => {
+    let owner = null
+    // TEMPORARY diagnostic (remove once the readout is confirmed visible):
+    // one log line per state change reaches desktop.log as a renderer error.
+    let lastSig = ''
+    const probeState = (rowFound) => {
+      const sig = JSON.stringify({
+        model: modelId,
+        combo: isCombo,
+        route: text || null,
+        row: rowFound,
+        display: display || null,
+      })
+      if (sig !== lastSig) {
+        lastSig = sig
+        console.error('[omni-probe]', sig)
+      }
+    }
     const sync = () => {
-      let el = document.querySelector('.' + READOUT_CLASS)
-      if (!display) {
-        if (el) el.remove()
+      // If the SDK owner was unmounted, remove any visible orphan and stop.
+      owner = document.querySelector('.' + OWNER_CLASS)
+      if (!owner) {
+        document.querySelector('.' + READOUT_CLASS)?.remove()
         return
       }
-      const modelRow = document.querySelector('[data-slot="composer-model-row"]')
-      if (!modelRow || !modelRow.parentNode) return
+      const modelRow = findModelRow()
+      if (!display || !modelRow || !modelRow.parentNode) {
+        probeState(Boolean(modelRow))
+        document.querySelector('.' + READOUT_CLASS)?.remove()
+        return
+      }
+
+      let el = document.querySelector('.' + READOUT_CLASS)
       if (!el) {
         el = document.createElement('span')
         el.className = READOUT_CLASS
         el.style.cssText = READOUT_STYLE
-        modelRow.parentNode.insertBefore(el, modelRow)
-      } else if (el.nextSibling !== modelRow) {
-        // Model row re-rendered; move the readout back directly before it.
+      }
+      if (el.parentNode !== modelRow.parentNode || el.nextSibling !== modelRow) {
         modelRow.parentNode.insertBefore(el, modelRow)
       }
       if (el.textContent !== display) el.textContent = display
     }
+
     sync()
-    // Re-attach only when the model row or our own span changes; observing every
-    // DOM mutation in the app would re-sync on each streamed token.
+    // Model row can be replaced by React during render. Observe only while this
+    // owner is mounted, and re-sync only when a row/readout node is added or removed.
     const observer = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        const touched = [...(m.addedNodes || []), ...(m.removedNodes || [])]
-        if (
-          touched.some(
-            (n) =>
-              n &&
-              (n.dataset?.slot === 'composer-model-row' ||
-                n.classList?.contains(READOUT_CLASS)),
-          )
-        ) {
-          sync()
-          break
-        }
-      }
+      if (mutations.some((m) => m.addedNodes.length || m.removedNodes.length)) sync()
     })
-    if (typeof document !== 'undefined' && document.body) {
-      observer.observe(document.body, { childList: true, subtree: true })
-    }
+    const body = document.body
+    if (body) observer.observe(body, { childList: true, subtree: true })
+
     return () => {
       observer.disconnect()
-      // Never leave a stale readout behind when the plugin unmounts.
-      document.querySelector('.' + READOUT_CLASS)?.remove()
+      // Do not remove the span on each data refresh: effects re-run whenever the
+      // route label changes. Only remove it when the SDK owner itself disappears.
+      if (!document.querySelector('.' + OWNER_CLASS)) {
+        document.querySelector('.' + READOUT_CLASS)?.remove()
+      }
     }
   }, [display])
 
-  // Placement is DOM-driven; the contribution only mounts the data/effect logic.
-  return null
+  // A real DOM node is required to own this component/effect in the SDK slot.
+  return jsx('span', {
+    className: OWNER_CLASS,
+    'aria-hidden': 'true',
+    style: { display: 'none' },
+  })
 }
 
 export default {
