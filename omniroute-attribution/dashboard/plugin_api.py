@@ -176,6 +176,15 @@ def active_route(session: str = ""):
         provider = _vendor_for_model(model)
     short = _short_provider(provider)
     label = _format_label(short, model)
+    if route.get("fallback"):
+        # A model failed and OmniRoute switched (retry or mid-stream): surface it.
+        from_model = _format_label(
+            _short_provider(str(route.get("fallback_from") or "")),
+            str(route.get("fallback_from") or ""),
+        )
+        if from_model:
+            label = f"{label} (was {from_model})"
+        label = "\u21af " + label
     return {
         "ok": True,
         "route": {
@@ -183,5 +192,7 @@ def active_route(session: str = ""):
             "model": model,
             "label": ("\u25c6 " + label) if label else "",
             "source": str(route.get("source") or ""),
+            "fallback": bool(route.get("fallback")),
+            "fallback_from": str(route.get("fallback_from") or ""),
         },
     }

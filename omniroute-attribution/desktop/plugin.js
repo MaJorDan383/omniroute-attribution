@@ -74,6 +74,7 @@ function OmniRouteLive({ ctx }) {
   const route = query.data && query.data.route
   const text = route && route.label ? String(route.label).replace(/^◆\s*/, '').trim() : ''
   const display = isCombo && text ? text + ' ◆' : ''
+  const isFallback = Boolean(route && route.fallback)
 
   useEffect(() => {
     let owner = null
@@ -100,6 +101,11 @@ function OmniRouteLive({ ctx }) {
         modelRow.parentNode.insertBefore(el, modelRow)
       }
       if (el.textContent !== display) el.textContent = display
+      // A fallback (model failed, OmniRoute switched) renders warm so it stands out.
+      const color = isFallback
+        ? 'var(--ui-warning, #d97706)'
+        : 'var(--ui-text-quaternary, var(--ui-text-secondary, currentColor))'
+      if (el.style.color !== color) el.style.color = color
     }
 
     sync()
@@ -119,7 +125,7 @@ function OmniRouteLive({ ctx }) {
         document.querySelector('.' + READOUT_CLASS)?.remove()
       }
     }
-  }, [display])
+  }, [display, isFallback])
 
   // A real DOM node is required to own this component/effect in the SDK slot.
   return jsx('span', {

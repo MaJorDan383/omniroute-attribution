@@ -47,7 +47,7 @@ _VENDORS_DIR = Path(__file__).resolve().parent.parent / "model-providers" / "omn
 # The shared modules keep state across a plugin reload, so a cached copy can predate
 # this plugin's code. These are the versions this file was written against.
 _CATALOG_VERSION = 1
-_CAPTURE_VERSION = 2
+_CAPTURE_VERSION = 3
 
 
 def _shared(name: str, filename: str, min_version: int):

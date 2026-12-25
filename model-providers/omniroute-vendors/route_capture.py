@@ -40,7 +40,8 @@ logger = logging.getLogger(__name__)
 
 # Bumped when the capture API changes: the attribution plugin re-executes a cached
 # copy that predates it (a plugin reload would otherwise hand new code an old module).
-MODULE_VERSION = 2
+# v3: remember_route marks fallback switches (model failed -> different model served).
+MODULE_VERSION = 3
 
 HEADER_MODEL = "x-omniroute-model"
 HEADER_PROVIDER = "x-omniroute-provider"
@@ -89,12 +90,30 @@ def clear_route(key: str) -> None:
 
 
 def remember_route(key: str, route: dict) -> None:
-    """Record the route served for *key*."""
+    """Record the route served for *key*.
+
+    When the same turn already recorded a *different* real model (a retry after a
+    failed attempt, or a mid-stream switch), the new route is marked as a fallback
+    and keeps the previous model in ``fallback_from`` so the composer readout can
+    show that a switch happened.
+    """
     if not key or not route:
         return
     with _ROUTES_LOCK:
         _evict_locked()
-        _ROUTES[key] = route
+        prev_model = str((_ROUTES.get(key) or {}).get("model") or "").strip()
+        new_model = str(route.get("model") or "").strip()
+        enriched = dict(route)
+        if (
+            prev_model
+            and new_model
+            and prev_model.lower() not in _PLACEHOLDER_MODELS
+            and new_model.lower() not in _PLACEHOLDER_MODELS
+            and prev_model.lower() != new_model.lower()
+        ):
+            enriched["fallback"] = True
+            enriched["fallback_from"] = prev_model
+        _ROUTES[key] = enriched
         # Session-scoped latest route for the live composer chip. The per-turn _ROUTES
         # entry is claimed (removed) by the attribution footer at turn end; this map is
         # deliberately NOT claimed, so the last decided upstream stays available until a
@@ -105,7 +124,7 @@ def remember_route(key: str, route: dict) -> None:
                 for stale in list(_SESSION_LATEST)[: _SESSION_LATEST_MAX // 4]:
                     _SESSION_LATEST.pop(stale, None)
             _SESSION_LATEST.pop(sid, None)
-            _SESSION_LATEST[sid] = dict(route, turn=key)
+            _SESSION_LATEST[sid] = dict(enriched, turn=key)
 
 
 # Session -> most recent route dict (see remember_route). Separate from the claimable
