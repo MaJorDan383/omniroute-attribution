@@ -177,14 +177,10 @@ def active_route(session: str = ""):
     short = _short_provider(provider)
     label = _format_label(short, model)
     if route.get("fallback"):
-        # A model failed and OmniRoute switched (retry or mid-stream): surface it.
-        from_model = _format_label(
-            _short_provider(str(route.get("fallback_from") or "")),
-            str(route.get("fallback_from") or ""),
-        )
-        if from_model:
-            label = f"{label} (was {from_model})"
-        label = "\u21af " + label
+        # A model failed and OmniRoute switched: mark it. The original model stays
+        # visible in the main model field right of the readout, so "/was:" (which
+        # points at that field) is all the annotation needed — no name repeated.
+        label = f"{label} /was:"
     return {
         "ok": True,
         "route": {
