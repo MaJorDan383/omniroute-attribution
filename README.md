@@ -5,9 +5,10 @@ plugin-only — none patch Hermes itself.
 
 | Path | Kind | What it does |
 |---|---|---|
+| [`btc-research-lab/`](btc-research-lab/) | general plugin | Self-improving BTC perpetual research lab: discovers ideas from GitHub, TradingView/Pine and channel subtitles, sweeps them on venue-accurate Pionex-costed history, and ships only winners as the live rule. |
 | [`model-providers/omniroute-vendors/`](model-providers/omniroute-vendors/) | `model-provider` | Exposes [OmniRoute](https://github.com/mobidian/omniroute)'s upstream vendors as individual Hermes model-picker rows instead of one flat 2,000-model row. |
 | [`omniroute-attribution/`](omniroute-attribution/) | general plugin | Appends the resolved model + provider to the end of replies OmniRoute served via one of its routing combos (`auto/*`, `Hand Picked`). |
-| [`strata-lifecycle/`](strata-lifecycle/) | general plugin | Connects [Strata](https://github.com/Niko1221/Strata)'s local OpenAI-compatible engine to Hermes: keeps its served model in the picker, starts the runtime on demand (headless, no GUI), and adds a status-bar chip. |
+| [`strata-lifecycle/`](strata-lifecycle/) | general plugin | Connects [Strata](https://github.com/Niko1221/Strata)'s local OpenAI-compatible engine to Hermes: keeps its served model in the picker, starts the runtime on demand, and adds a status-bar chip. **This snapshot is v1.4.5 (headless start); the current app-first v1.5.0 lives in the [`strata-manager`](https://github.com/MaJorDan383/strata-manager) repo.** |
 | [`unsloth-lifecycle/`](unsloth-lifecycle/) | general plugin | Keeps every [Unsloth Studio](https://unsloth.ai) model in the picker and starts the Studio API on demand when the desktop app is closed. |
 
 ## Install
@@ -16,11 +17,13 @@ Copy into `$HERMES_HOME/plugins/`, then restart Hermes.
 
 ```bash
 # Windows: $HERMES_HOME is usually %LOCALAPPDATA%\hermes
+cp -r btc-research-lab "$HERMES_HOME/plugins/"
 cp -r model-providers/omniroute-vendors "$HERMES_HOME/plugins/model-providers/"
 cp -r omniroute-attribution "$HERMES_HOME/plugins/"
 cp -r unsloth-lifecycle "$HERMES_HOME/plugins/"
 cp -r strata-lifecycle "$HERMES_HOME/plugins/"
 
+hermes plugins enable btc-research-lab
 hermes plugins enable omniroute-attribution
 hermes plugins enable unsloth-lifecycle
 hermes plugins enable strata-lifecycle
