@@ -82,6 +82,57 @@ def _format_label(provider: str, model: str) -> str:
     return provider + "/" + model
 
 
+def _catalog_module():
+    """The shared catalog module (model -> vendor), or None.
+
+    Same stable module name the attribution plugin and the vendor component use, so
+    this reads the one in-process cache instead of importing a second copy.
+    """
+    mod = sys.modules.get("hermes_omniroute_catalog")
+    if mod is not None:
+        return mod
+    path = _PLUGINS_DIR / "model-providers" / "omniroute-vendors" / "catalog.py"
+    if not path.exists():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("hermes_omniroute_catalog", path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["hermes_omniroute_catalog"] = module
+        spec.loader.exec_module(module)
+        return module
+    except Exception:  # health: a broken optional lookup must never break the mount
+        return None
+
+
+def _short_provider(provider: str) -> str:
+    """Compact provider name for the readout: first hyphen segment, `combo` dropped."""
+    provider = (provider or "").strip()
+    if not provider or provider.lower() == "combo":
+        return ""
+    return provider.split("-", 1)[0]
+
+
+def _vendor_for_model(model: str) -> str:
+    """The upstream vendor serving *model* per the offline catalog, when unambiguous."""
+    model = (model or "").strip()
+    if not model:
+        return ""
+    cat = _catalog_module()
+    if cat is None:
+        return ""
+    try:
+        known = cat.catalog_offline()
+        if known is None or not getattr(known, "models", None):
+            return ""
+        vendor, _catalog_id = known.resolve_vendor(model)
+        vendor = str(vendor or "").strip()
+        return "" if vendor.lower() == "combo" else vendor
+    except Exception:
+        return ""
+
+
 @router.get("/active-route")
 def active_route(session: str = ""):
     """The most recently decided OmniRoute combo route for the focused/global session.
@@ -120,7 +171,11 @@ def active_route(session: str = ""):
 
     provider = str(route.get("provider") or "").strip()
     model = str(route.get("model") or "").strip()
-    label = _format_label(provider, model)
+    if not provider:
+        # Streamed turns carry no provider header; the catalog knows who serves it.
+        provider = _vendor_for_model(model)
+    short = _short_provider(provider)
+    label = _format_label(short, model)
     return {
         "ok": True,
         "route": {

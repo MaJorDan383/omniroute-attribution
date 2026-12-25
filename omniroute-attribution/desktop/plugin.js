@@ -77,22 +77,6 @@ function OmniRouteLive({ ctx }) {
 
   useEffect(() => {
     let owner = null
-    // TEMPORARY diagnostic (remove once the readout is confirmed visible):
-    // one log line per state change reaches desktop.log as a renderer error.
-    let lastSig = ''
-    const probeState = (rowFound) => {
-      const sig = JSON.stringify({
-        model: modelId,
-        combo: isCombo,
-        route: text || null,
-        row: rowFound,
-        display: display || null,
-      })
-      if (sig !== lastSig) {
-        lastSig = sig
-        console.error('[omni-probe]', sig)
-      }
-    }
     const sync = () => {
       // If the SDK owner was unmounted, remove any visible orphan and stop.
       owner = document.querySelector('.' + OWNER_CLASS)
@@ -102,7 +86,6 @@ function OmniRouteLive({ ctx }) {
       }
       const modelRow = findModelRow()
       if (!display || !modelRow || !modelRow.parentNode) {
-        probeState(Boolean(modelRow))
         document.querySelector('.' + READOUT_CLASS)?.remove()
         return
       }
