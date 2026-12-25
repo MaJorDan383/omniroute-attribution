@@ -36,16 +36,16 @@ In the interactive pickers (`hermes model`, setup wizard, Telegram `/model`) the
 fold into a single **OmniRoute** group with a vendor sub-picker
 (they share `picker_group`). The Desktop picker shows them as flat rows.
 
-**`omniroute-attribution/`** (general plugin) — appends the resolved route to the
-end of any reply that a combo produced:
+**`omniroute-attribution/`** (general plugin) — shows the resolved route live in the
+composer, immediately before the main model field, only in sessions whose main model
+is an OmniRoute combo:
 
 ```
-Sure — here's the fix …
-◆ nvidia / minimaxai/minimax-m3.1-flash
+nara/glm—5.3—flash-free ◆
 ```
 
-Only combo replies get a footer. A pinned model already names itself, so it stays
-clean.
+A fallback (a model failed and OmniRoute switched) renders warm with a `/was:`
+pointer to the model field, which still names the originally requested model…
 
 ## How it works
 
@@ -74,16 +74,13 @@ it does instead:
   `x-hermes-route-key: <session>|<turn>` and clears that turn's stale route.
 - The hook reads the marker back from `response.request.headers` — same request, any
   thread — and records the route. Headers when they exist; otherwise, for
-  `text/event-stream`, it sniffs the first real `model` out of the SSE body as it
-  streams past (a pass-through wrapper on `iter_bytes`).
-- `transform_llm_output` runs at the end of the turn — after the stream has been
-  consumed — and appends the footer once. A streamed route names only the model; the
-  vendor is resolved from the catalog (`resolve_vendor`), and the footer falls back
-  to `◆ <model>` when the served id is ambiguous.
-
-The rewrite is **append-only** so the already-streamed deltas remain a valid prefix
-of the final text. (`hold_stream=True` would disable streaming for the profile,
-which is why it isn't used.)
+  `text/event-stream`, it sniffs the `model` out of the SSE body as it streams past
+  (a pass-through wrapper on `iter_bytes`). The sniff keeps watching after the first
+  model, so a mid-stream failover that re-emits a different `model` is captured too,
+  and the route is marked as a fallback.
+- The desktop half polls `GET /api/plugins/omniroute-attribution/active-route`
+  (session-scoped latest route) and renders the readout; a streamed route names only
+  the model, and the vendor is resolved from the catalog (`resolve_vendor`).
 
 ## Install
 
@@ -130,15 +127,16 @@ discovery).
   (`om-openrouter` + `openrouter/baidu/x:free`). Ask for a bare upstream id without
   the vendor namespace and OmniRoute may 404 — that's router behavior, not the
   plugin's.
-- **One footer per turn.** Attribution follows the last routed call in the turn, so a
-  multi-call tool turn reports the model that produced the final text.
-- **The footer is part of the reply.** It is appended before the assistant row is
-  persisted, so it is what the transcript stores and what the next turn's history
-  replays.
+- **One route per turn.** Attribution follows the last routed call in the turn, so a
+  multi-call tool turn reports the model that produced the final text. When that call
+  followed a failed one, the readout is marked with `/was:` (warm) — the original
+  model is still visible in the model field beside it.
+- **The readout is ephemeral UI.** It lives only in the composer and is not part of
+  the reply text or the stored transcript.
 - **Streamed attribution is model-first.** OmniRoute sends no provider header on a
   stream, so the vendor comes from the catalog (`nvidia` for
-  `minimaxai/minimax-m3.1-flash`); an id the catalog cannot place yields
-  `◆ <model>` alone rather than a guessed vendor.
+  `minimaxai/minimax-m3.1-flash`); an id the catalog cannot place yields the model
+  alone rather than a guessed vendor.
 - **One deliberate private import.** `route_capture.build_http_client` asks core for
   its own keepalive client (`agent.process_bootstrap` + `agent.ssl_verify`) so this
   provider keeps core's transport policy instead of replacing it; if those move, it

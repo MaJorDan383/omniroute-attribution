@@ -34,7 +34,6 @@ from fastapi import APIRouter
 
 router = APIRouter()
 
-_PLUGIN_ID = "omniroute-attribution"
 _SHARED_NAME = "hermes_omniroute_route"
 
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent          # omniroute-attribution/

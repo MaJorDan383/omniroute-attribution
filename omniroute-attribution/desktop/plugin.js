@@ -77,11 +77,9 @@ function OmniRouteLive({ ctx }) {
   const isFallback = Boolean(route && route.fallback)
 
   useEffect(() => {
-    let owner = null
     const sync = () => {
       // If the SDK owner was unmounted, remove any visible orphan and stop.
-      owner = document.querySelector('.' + OWNER_CLASS)
-      if (!owner) {
+      if (!document.querySelector('.' + OWNER_CLASS)) {
         document.querySelector('.' + READOUT_CLASS)?.remove()
         return
       }
@@ -109,19 +107,21 @@ function OmniRouteLive({ ctx }) {
     }
 
     sync()
-    // Model row can be replaced by React during render. Observe only while this
-    // owner is mounted, and re-sync only when a row/readout node is added or removed.
-    const observer = new MutationObserver((mutations) => {
-      if (mutations.some((m) => m.addedNodes.length || m.removedNodes.length)) sync()
-    })
-    const body = document.body
-    if (body) observer.observe(body, { childList: true, subtree: true })
+    // Model row can be replaced by React during render. Observe only while there is
+    // something to place; with no display the effect is a no-op and never observes.
+    let observer = null
+    if (display) {
+      observer = new MutationObserver((mutations) => {
+        if (mutations.some((m) => m.addedNodes.length || m.removedNodes.length)) sync()
+      })
+      observer.observe(document.body, { childList: true, subtree: true })
+    }
 
     return () => {
-      observer.disconnect()
+      if (observer) observer.disconnect()
       // Do not remove the span on each data refresh: effects re-run whenever the
       // route label changes. Only remove it when the SDK owner itself disappears.
-      if (!document.querySelector('.' + OWNER_CLASS)) {
+      if (!display && !document.querySelector('.' + OWNER_CLASS)) {
         document.querySelector('.' + READOUT_CLASS)?.remove()
       }
     }

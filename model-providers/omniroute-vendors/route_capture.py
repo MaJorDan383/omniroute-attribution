@@ -41,7 +41,9 @@ logger = logging.getLogger(__name__)
 # Bumped when the capture API changes: the attribution plugin re-executes a cached
 # copy that predates it (a plugin reload would otherwise hand new code an old module).
 # v3: remember_route marks fallback switches (model failed -> different model served).
-MODULE_VERSION = 3
+# v4: stream sniff keeps watching after the first model so a mid-stream failover
+#     (later chunks naming a different model) is captured as a fallback too.
+MODULE_VERSION = 4
 
 HEADER_MODEL = "x-omniroute-model"
 HEADER_PROVIDER = "x-omniroute-provider"
@@ -216,26 +218,31 @@ def _sniff_stream(response: Any, key: str) -> None:
 
     ``iter_text``/``iter_lines`` both delegate to ``iter_bytes``, so wrapping that
     one method covers every consumer (the OpenAI SDK reads ``iter_lines``).
+
+    The sniff does not stop at the first model: a mid-stream failover re-emits a
+    different ``model`` in later chunks, and each distinct real model is re-recorded
+    (``remember_route`` marks the change as a fallback). Same-value repeats are
+    deduped in ``state`` so a long stream only remembers once per distinct model.
     """
     original = getattr(response, "iter_bytes", None)
     if original is None or getattr(original, "_hermes_omni_sniff", False):
         return
-    state = {"pending": b"", "done": False}
+    state = {"pending": b"", "last": ""}
 
     def sniffing_iter(*args: Any, **kwargs: Any):
         for chunk in original(*args, **kwargs):
-            if not state["done"] and chunk:
+            if chunk:
                 state["pending"] = (state["pending"] + chunk)[-_SNIFF_MAX:]
                 for match in _MODEL_FIELD.finditer(state["pending"]):
                     served = match.group(1).decode("utf-8", "replace").strip()
                     if served and served.lower() not in _PLACEHOLDER_MODELS:
-                        state["done"] = True
-                        state["pending"] = b""
-                        remember_route(
-                            key, {"model": served, "provider": "", "decision": "", "source": "stream"}
-                        )
-                        break
-                if not state["done"] and len(state["pending"]) > _SNIFF_TAIL:
+                        if served.lower() != state["last"]:
+                            state["last"] = served.lower()
+                            remember_route(
+                                key,
+                                {"model": served, "provider": "", "decision": "", "source": "stream"},
+                            )
+                if len(state["pending"]) > _SNIFF_TAIL:
                     state["pending"] = state["pending"][-_SNIFF_TAIL:]
             yield chunk
 
