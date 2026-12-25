@@ -116,9 +116,8 @@ def remember_route(key: str, route: dict) -> None:
             enriched["fallback"] = True
             enriched["fallback_from"] = prev_model
         _ROUTES[key] = enriched
-        # Session-scoped latest route for the live composer chip. The per-turn _ROUTES
-        # entry is claimed (removed) by the attribution footer at turn end; this map is
-        # deliberately NOT claimed, so the last decided upstream stays available until a
+        # Session-scoped latest route for the live composer chip. This map is never
+        # consumed in-process, so the last decided upstream stays available until a
         # newer combo call overwrites it. pop+reinsert keeps dict order most-recent-first.
         sid = str(key or "").split("|", 1)[0]
         if sid:
@@ -129,8 +128,8 @@ def remember_route(key: str, route: dict) -> None:
             _SESSION_LATEST[sid] = dict(enriched, turn=key)
 
 
-# Session -> most recent route dict (see remember_route). Separate from the claimable
-# per-turn map so the live readout survives the footer's end-of-turn claim.
+# Session -> most recent route dict (see remember_route). Kept separate from the
+# per-turn map so the live readout persists across turns until overwritten.
 _SESSION_LATEST: dict[str, dict] = {}
 _SESSION_LATEST_MAX = 256
 
@@ -138,10 +137,9 @@ _SESSION_LATEST_MAX = 256
 def latest_route(session_id: str | None = None) -> dict | None:
     """Most recently decided route for *session_id*, or the global latest when omitted.
 
-    Read-only: unlike :func:`claim_route`, this never removes an entry (the attribution
-    footer owns the per-turn claim). Returns ``None`` when no combo route has been seen,
-    or when the loaded capture module predates this store (the router then signals a
-    gateway restart).
+    Read-only: entries stay until the session's next combo call overwrites them.
+    Returns ``None`` when no combo route has been seen, or when the loaded capture
+    module predates this store (the router then signals a gateway restart).
     """
     with _ROUTES_LOCK:
         if session_id:
@@ -157,22 +155,6 @@ def all_latest_routes() -> dict[str, dict]:
     """Snapshot of every session's latest route (diagnostics / id matching)."""
     with _ROUTES_LOCK:
         return {sid: dict(route) for sid, route in _SESSION_LATEST.items()}
-
-
-def route_for(key: str) -> dict | None:
-    """The route recorded for *key*, without consuming it."""
-    if not key:
-        return None
-    with _ROUTES_LOCK:
-        return _ROUTES.get(key)
-
-
-def claim_route(key: str) -> dict | None:
-    """Take (and remove) the route recorded for *key* — one footer per turn."""
-    if not key:
-        return None
-    with _ROUTES_LOCK:
-        return _ROUTES.pop(key, None)
 
 
 # ── httpx hook ─────────────────────────────────────────────────────────────

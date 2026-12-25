@@ -156,7 +156,7 @@ def _is_combo_model(model_id: str) -> bool:
     """True when `model_id` is one of OmniRoute's router/combo entry points.
 
     Combos are the only models whose resolved upstream differs from the requested
-    id, so they are the only ones needing a footer. Asked of the shared catalog
+    id, so they are the only ones needing attribution. Asked of the shared catalog
     (`owned_by == "combo"`), which covers `Hand Picked` as well as `auto/*`; an
     unknown `auto/*` id counts as a combo.
     """
