@@ -131,6 +131,11 @@ discovery).
   multi-call tool turn reports the model that produced the final text. When that call
   followed a failed one, the readout is marked with `/was:` (warm) — the original
   model is still visible in the model field beside it.
+- **Scoped to one composer copy.** The app keeps more than one composer mounted (a
+  hidden HUD/secondary instance beside the visible one), so the desktop half looks up
+  the model row inside the composer root its own SDK owner mounted into and prefers a
+  row that is actually laid out. A document-wide `querySelector` finds the hidden
+  copy's model row first and the readout never becomes visible.
 - **The readout is ephemeral UI.** It lives only in the composer and is not part of
   the reply text or the stored transcript.
 - **Streamed attribution is model-first.** OmniRoute sends no provider header on a
