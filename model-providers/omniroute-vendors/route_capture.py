@@ -34,6 +34,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -43,7 +44,12 @@ logger = logging.getLogger(__name__)
 # v3: remember_route marks fallback switches (model failed -> different model served).
 # v4: stream sniff keeps watching after the first model so a mid-stream failover
 #     (later chunks naming a different model) is captured as a fallback too.
-MODULE_VERSION = 4
+# v5: routes also carry `requested` — the combo id the turn asked for, stamped by the
+#     middleware next to the route key, so a route recorded in a session that was
+#     switched TO the combo as a fallback destination stays self-describing.
+# v6: a non-2xx response marks the turn failed (mark_route_failed) so the read API
+#     returns no route instead of the previous turn's stale model; a success clears it.
+MODULE_VERSION = 6
 
 HEADER_MODEL = "x-omniroute-model"
 HEADER_PROVIDER = "x-omniroute-provider"
@@ -52,6 +58,10 @@ HEADER_DECISION = "x-omniroute-decision"
 # Opaque per-request marker the caller injects; the hook reads it back off the
 # response's own request object. Never decoded — both sides build the same string.
 KEY_HEADER = "x-hermes-route-key"
+# The combo id the turn requested, stamped alongside KEY_HEADER and copied into the
+# recorded route (`requested`). Lets a readout prove the route belongs to a combo
+# turn even when the session's configured model is not a combo (fallback destination).
+KEY_REQUESTED = "x-hermes-route-requested"
 
 _HOOK_MARK = "_hermes_omniroute_route_hook"
 
@@ -98,6 +108,9 @@ def remember_route(key: str, route: dict) -> None:
     failed attempt, or a mid-stream switch), the new route is marked as a fallback
     and keeps the previous model in ``fallback_from`` so the composer readout can
     show that a switch happened.
+
+    A success clears any failure marker for the key (a retry that lands is a real
+    route, not a failure).
     """
     if not key or not route:
         return
@@ -115,6 +128,7 @@ def remember_route(key: str, route: dict) -> None:
         ):
             enriched["fallback"] = True
             enriched["fallback_from"] = prev_model
+        enriched.pop("failed", None)  # a success supersedes a failure for this key
         _ROUTES[key] = enriched
         # Session-scoped latest route for the live composer chip. This map is never
         # consumed in-process, so the last decided upstream stays available until a
@@ -125,7 +139,34 @@ def remember_route(key: str, route: dict) -> None:
                 for stale in list(_SESSION_LATEST)[: _SESSION_LATEST_MAX // 4]:
                     _SESSION_LATEST.pop(stale, None)
             _SESSION_LATEST.pop(sid, None)
-            _SESSION_LATEST[sid] = dict(enriched, turn=key)
+            _SESSION_LATEST[sid] = dict(enriched, turn=key, ts=time.time())
+
+
+def mark_route_failed(key: str, status: int = 0) -> None:
+    """Record that the turn's OmniRoute call failed, so the read API reports no route.
+
+    Without this, a failed turn leaves the previous turn's route as the session's
+    latest, and the composer would keep showing a model that this turn never used.
+    The marker is replaced the moment any success lands for the same key (see
+    remember_route), so a retry that succeeds still shows its real route.
+    """
+    if not key:
+        return
+    with _ROUTES_LOCK:
+        _evict_locked()
+        enriched = {
+            "model": "",
+            "provider": "",
+            "decision": "",
+            "source": "failed",
+            "failed": True,
+            "status": int(status or 0),
+        }
+        _ROUTES[key] = enriched
+        sid = str(key or "").split("|", 1)[0]
+        if sid:
+            _SESSION_LATEST.pop(sid, None)
+            _SESSION_LATEST[sid] = dict(enriched, turn=key, ts=time.time())
 
 
 # Session -> most recent route dict (see remember_route). Kept separate from the
@@ -172,6 +213,18 @@ def _request_key(response: Any) -> str:
         return ""
 
 
+def _request_requested(response: Any) -> str:
+    """The combo id this response's request asked for, or "" when unstamped."""
+    request = getattr(response, "request", None)
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return ""
+    try:
+        return str(headers.get(KEY_REQUESTED) or "").strip()
+    except Exception:
+        return ""
+
+
 def _route_from_headers(headers: Any) -> dict | None:
     model = str(headers.get(HEADER_MODEL) or "").strip()
     provider = str(headers.get(HEADER_PROVIDER) or "").strip()
@@ -195,7 +248,7 @@ def _is_event_stream(response: Any) -> bool:
         return False
 
 
-def _sniff_stream(response: Any, key: str) -> None:
+def _sniff_stream(response: Any, key: str, requested: str = "") -> None:
     """Record the served model from the SSE body as it goes past.
 
     ``iter_text``/``iter_lines`` both delegate to ``iter_bytes``, so wrapping that
@@ -222,7 +275,13 @@ def _sniff_stream(response: Any, key: str) -> None:
                             state["last"] = served.lower()
                             remember_route(
                                 key,
-                                {"model": served, "provider": "", "decision": "", "source": "stream"},
+                                {
+                                    "model": served,
+                                    "provider": "",
+                                    "decision": "",
+                                    "source": "stream",
+                                    "requested": requested,
+                                },
                             )
                 if len(state["pending"]) > _SNIFF_TAIL:
                     state["pending"] = state["pending"][-_SNIFF_TAIL:]
@@ -241,19 +300,25 @@ def _on_response(response: Any) -> None:
         key = _request_key(response)
         if not key:
             return
+        requested = _request_requested(response)
         status = int(getattr(response, "status_code", 0) or 0)
         if not 200 <= status < 300:
+            # The turn failed: mark it so the read API reports no route instead of
+            # showing the previous turn's model. A later success for the same key
+            # replaces this marker (remember_route clears the `failed` flag).
+            mark_route_failed(key, status)
             return
         headers = getattr(response, "headers", None)
         if headers is None:
             return
         route = _route_from_headers(headers)
         if route is not None:
+            route["requested"] = requested
             remember_route(key, route)
             return
         # No attribution headers: a streamed reply names the served model in-band.
         if _is_event_stream(response):
-            _sniff_stream(response, key)
+            _sniff_stream(response, key, requested)
     except Exception:
         logger.debug("OmniRoute route capture skipped", exc_info=True)
 

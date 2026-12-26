@@ -31,6 +31,10 @@ const ID = 'omniroute-attribution'
 const POLL_MS = 1500
 const READOUT_CLASS = 'omniroute-live-route'
 const OWNER_CLASS = 'omniroute-live-route-owner'
+// A session-exact route older than this is stale (the session was switched away, or the
+// route belongs to an older conversation); the readout hides instead of showing a dead
+// model. Generous: a slow turn can run minutes without a new model decision.
+const ROUTE_MAX_AGE_MS = 10 * 60 * 1000
 // Both composer copies render a model row under one of these slots.
 const MODEL_ROW_SELECTOR =
   '[data-slot="portal-composer-model-slot"], [data-slot="composer-model-row"]'
@@ -100,14 +104,31 @@ function OmniRouteLive({ ctx }) {
   })
 
   const route = query.data && query.data.route
+  // Show the readout in two cases:
+  //  1. the session's configured model is an OmniRoute combo (as before), or
+  //  2. this exact session was served by a combo even though its configured model is
+  //     not one — the fallback-destination case. Hermes switches a failing session to
+  //     e.g. `auto/best-coding` at runtime without touching the configured model, so
+  //     gate 1 alone hid every fallback-switched turn. Gate 2 needs a session-exact
+  //     route (`session_match`, never the global-latest fallback) that is recent —
+  //     otherwise another session's stale combo readout would leak in.
+  const routeAge = route && route.ts ? Date.now() - Number(route.ts) * 1000 : Infinity
+  const comboServed = Boolean(
+    route && route.session_match && routeAge < ROUTE_MAX_AGE_MS,
+  )
   const text = route && route.label ? String(route.label).replace(/^◆\s*/, '').trim() : ''
-  const display = isCombo && text ? text + ' ◆' : ''
+  const display = (isCombo || comboServed) && text ? text + ' ◆' : ''
   const isFallback = Boolean(route && route.fallback)
 
   useEffect(() => {
     const owningRow = (root) =>
       root.querySelector(`.${READOUT_CLASS}[data-omni-owner="${ownerId}"]`)
 
+    // Re-sync when the model row or our readout is touched inside the composer.
+    // The row can be replaced by a React render, so the observer re-attaches to
+    // whatever parent holds the row now (cheap query per sync, not per mutation).
+    let observer = null
+    let observedParent = null
     const sync = () => {
       // Leftovers from an older build carry no instance stamp.
       document
@@ -118,6 +139,7 @@ function OmniRouteLive({ ctx }) {
       // If the SDK owner was unmounted, remove this instance's readout and stop.
       if (!owner || !owner.isConnected) {
         owningRow(document)?.remove()
+        if (observer) { observer.disconnect(); observer = null }
         return
       }
       // Stay inside the composer this contribution was mounted into.
@@ -130,6 +152,16 @@ function OmniRouteLive({ ctx }) {
       }
 
       let el = mine
+      // One readout per model row: two composer copies (visible + hidden HUD) can
+      // target the same row, and each instance's sync would otherwise insert its own
+      // span, duplicating the description text. If this row already shows a readout
+      // (ours or another instance's — the route text is identical for both), reuse
+      // it and never add a second.
+      const existing = modelRow.previousElementSibling
+      if (existing && existing.classList.contains(READOUT_CLASS) && existing !== el) {
+        el?.remove()   // drop our orphan if it was attached elsewhere
+        return
+      }
       if (!el) {
         el = document.createElement('span')
         el.className = READOUT_CLASS
@@ -145,18 +177,20 @@ function OmniRouteLive({ ctx }) {
         ? 'var(--ui-warning, #d97706)'
         : 'var(--ui-text-quaternary, var(--ui-text-secondary, currentColor))'
       if (el.style.color !== color) el.style.color = color
-    }
 
-    sync()
-    // Model row can be replaced by React during render. Observe only while there is
-    // something to place; with no display the effect is a no-op and never observes.
-    let observer = null
-    if (display) {
+      // Attach (or move) the observer to the row's parent — the only place where a
+      // relevant mutation (row replacement, readout insert/remove) can happen.
+      const parent = modelRow.parentNode
+      if (observer && observedParent === parent) return
+      observedParent = parent
+      if (observer) observer.disconnect()
       observer = new MutationObserver((mutations) => {
         if (mutations.some((m) => m.addedNodes.length || m.removedNodes.length)) sync()
       })
-      observer.observe(document.body, { childList: true, subtree: true })
+      observer.observe(parent, { childList: true })
     }
+
+    sync()
 
     return () => {
       if (observer) observer.disconnect()

@@ -152,6 +152,7 @@ def active_route(session: str = ""):
 
     wanted = {s.strip() for s in str(session or "").split(",") if s.strip()}
     route = None
+    session_match = False
     try:
         if wanted:
             all_routes = getattr(rc, "all_latest_routes", None)
@@ -159,6 +160,7 @@ def active_route(session: str = ""):
             for sid in wanted:
                 if sid in routes:
                     route = routes[sid]
+                    session_match = True
                     break
         if route is None:
             route = latest(None)
@@ -166,6 +168,12 @@ def active_route(session: str = ""):
         route = None
 
     if not route:
+        return {"ok": True, "route": None}
+
+    # A failed turn (5xx/timeout) leaves a failure marker as the session's latest
+    # instead of the previous turn's route, so the chip hides rather than showing a
+    # model this turn never used. A success overwrites the marker with a real route.
+    if route.get("failed"):
         return {"ok": True, "route": None}
 
     provider = str(route.get("provider") or "").strip()
@@ -189,5 +197,13 @@ def active_route(session: str = ""):
             "source": str(route.get("source") or ""),
             "fallback": bool(route.get("fallback")),
             "fallback_from": str(route.get("fallback_from") or ""),
+            # The combo id the turn requested, and whether this route was recorded for
+            # one of the queried sessions exactly (vs the global-latest fallback). A
+            # session whose configured model is NOT a combo — it was switched to the
+            # combo as a fallback destination — still lights the readout when its own
+            # session id matched, so the fallback's route is visible there too.
+            "requested": str(route.get("requested") or ""),
+            "session_match": bool(session_match),
+            "ts": float(route.get("ts") or 0.0),
         },
     }

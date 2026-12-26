@@ -47,7 +47,7 @@ _VENDORS_DIR = Path(__file__).resolve().parent.parent / "model-providers" / "omn
 # The shared modules keep state across a plugin reload, so a cached copy can predate
 # this plugin's code. These are the versions this file was written against.
 _CATALOG_VERSION = 1
-_CAPTURE_VERSION = 4
+_CAPTURE_VERSION = 6
 
 
 def _shared(name: str, filename: str, min_version: int):
@@ -201,11 +201,15 @@ def on_llm_execution(**kwargs):
 
     # Stamp the request so the httpx hook can key its capture to this turn from
     # whatever thread the request ends up running on, and drop any route an earlier
-    # call in this turn left behind.
+    # call in this turn left behind. The requested combo id rides along so a route
+    # recorded in a session switched TO the combo (fallback destination) stays
+    # self-describing on the read API.
     try:
         capture.clear_route(key)
         headers = dict(request.get("extra_headers") or {})
         headers[capture.KEY_HEADER] = key
+        if requested:
+            headers[capture.KEY_REQUESTED] = requested
         request = {**request, "extra_headers": headers}
     except Exception:
         logger.debug("OmniRoute route marker skipped", exc_info=True)
