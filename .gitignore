@@ -36,6 +36,3 @@ cache/
 unsloth-lifecycle/_runtime.json
 unsloth-lifecycle/_settings_override.json
 
-# strata-lifecycle handoff files (runtime diagnostics + chip toggles)
-strata-lifecycle/_runtime.json
-strata-lifecycle/_settings_override.json
