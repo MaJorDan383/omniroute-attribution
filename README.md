@@ -8,13 +8,6 @@ plugin-only — none patch Hermes itself.
 | [`model-providers/omniroute-vendors/`](model-providers/omniroute-vendors/) | `model-provider` | Exposes [OmniRoute](https://github.com/mobidian/omniroute)'s upstream vendors as individual Hermes model-picker rows instead of one flat 2,000-model row. |
 | [`omniroute-attribution/`](omniroute-attribution/) | general plugin | Appends the resolved model + provider to the end of replies OmniRoute served via one of its routing combos (`auto/*`, `Hand Picked`). |
 
-`btc-research-lab`, `unsloth-lifecycle` and `strata-lifecycle` used to live here
-too; they now have their own public repos:
-[`MaJorDan383/btc-research-lab`](https://github.com/MaJorDan383/btc-research-lab),
-[`MaJorDan383/unsloth-lifecycle`](https://github.com/MaJorDan383/unsloth-lifecycle)
-and [`MaJorDan383/strata-manager`](https://github.com/MaJorDan383/strata-manager)
-(Strata Manager, the current app-first plugin).
-
 ## Install
 
 Copy into `$HERMES_HOME/plugins/`, then restart Hermes.
@@ -92,6 +85,3 @@ No credentials are stored in this repo.
 
 - These are personal installs, not published packages. Expect hard-won plugin
   behavior over generic-library polish.
-- `btc-research-lab` and `unsloth-lifecycle` moved to their own public repos
-  (see above); the Unsloth lifecycle design notes live in the
-  [`unsloth-lifecycle`](https://github.com/MaJorDan383/unsloth-lifecycle) repo.
