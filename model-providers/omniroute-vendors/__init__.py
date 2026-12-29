@@ -152,6 +152,15 @@ def _build_profiles(cat):
             # OmniRoute had dropped kept its row. The row still renders offline because
             # `fetch_models()` below falls back to the on-disk snapshot on its own.
             fallback_models=(),
+            # Curated floor only. Core's `_build_curated_lists` (model_switch_providers.py:1343)
+            # seeds the non-blocking GUI picker with `static_models or fallback_models` so a cold
+            # disk-cache read never renders an empty vendor row (the fingerprint keys on
+            # auth.json, which rewrites on every request, so the picker's disk cache goes cold
+            # constantly). Unlike `fallback_models` it is not used by `merge_profile_catalog`
+            # (which reads only live + `fallback_models`), so it cannot pin retired models:
+            # rows show the last snapshot when the cache is cold and converge back to live on
+            # the next refresh. It mirrors the same snapshot `fetch_models()` falls back to.
+            static_models=tuple(model_ids),
             model_capabilities=capabilities,
             picker_group=(_GROUP_ID, "OmniRoute", "Every upstream provider OmniRoute routes to"),
         )
