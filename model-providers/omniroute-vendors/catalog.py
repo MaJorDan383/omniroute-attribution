@@ -251,7 +251,7 @@ class OmniCatalog:
         best: tuple[str, str] | None = None
         needle = "/" + served
         for catalog_id, candidate in self.models.items():
-            if catalog_id.endswith(needle) and (best is None or len(catalog_id) < len(best[1])):
+            if catalog_id.endswith(needle) and (best is None or len(catalog_id) > len(best[1])):
                 best = (candidate.vendor, catalog_id)
         if best is not None:
             return best
