@@ -37,8 +37,9 @@ fold into a single **OmniRoute** group with a vendor sub-picker
 (they share `picker_group`). The Desktop picker shows them as flat rows.
 
 **`omniroute-attribution/`** (general plugin) — shows the resolved route live in the
-composer, immediately before the main model field, only in sessions whose main model
-is an OmniRoute combo:
+composer, immediately before the main model field, only while the currently selected
+model exactly matches the combo that produced a recent route for one of that composer's
+session ids:
 
 ```
 nara/glm—5.3—flash-free ◆
@@ -79,8 +80,10 @@ it does instead:
   model, so a mid-stream failover that re-emits a different `model` is captured too,
   and the route is marked as a fallback.
 - The desktop half polls `GET /api/plugins/omniroute-attribution/active-route`
-  (session-scoped latest route) and renders the readout; a streamed route names only
-  the model, and the vendor is resolved from the catalog (`resolve_vendor`).
+  (session-scoped latest route) and renders the readout only when the selected model
+  exactly matches the combo recorded for the focused composer's session ids. The API
+  returns which id matched; a global-latest or prior-model route is ignored, so switching
+  sessions/models hides it. A route with no identifiable requested combo is not shown.
 
 ## Install
 
@@ -131,11 +134,6 @@ discovery).
   multi-call tool turn reports the model that produced the final text. When that call
   followed a failed one, the readout is marked with `/was:` (warm) — the original
   model is still visible in the model field beside it.
-- **Scoped to one composer copy.** The app keeps more than one composer mounted (a
-  hidden HUD/secondary instance beside the visible one), so the desktop half looks up
-  the model row inside the composer root its own SDK owner mounted into and prefers a
-  row that is actually laid out. A document-wide `querySelector` finds the hidden
-  copy's model row first and the readout never becomes visible.
 - **The readout is ephemeral UI.** It lives only in the composer and is not part of
   the reply text or the stored transcript.
 - **Streamed attribution is model-first.** OmniRoute sends no provider header on a
@@ -147,3 +145,13 @@ discovery).
   provider keeps core's transport policy instead of replacing it; if those move, it
   falls back to a local `httpx.Client` and attribution keeps working. `hermes plugins
   validate` reports this as a warning, not a failure.
+
+
+### Mobile app replies
+
+The phone cannot render the composer readout, so when a turn is submitted from the
+Hermes mobile app the same live-route text is appended to the reply itself
+(`nvidia/moonshotai/kimi-k3.1-pro`, plus ` /was:` only when a non-combo main model was
+switched to a combo — the same rules as the composer readout). Replies on every other
+surface are untouched. Implemented with the `transform_llm_output` hook reading the
+same per-turn route record the chip uses.

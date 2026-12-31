@@ -47,7 +47,7 @@ _VENDORS_DIR = Path(__file__).resolve().parent.parent / "model-providers" / "omn
 # The shared modules keep state across a plugin reload, so a cached copy can predate
 # this plugin's code. These are the versions this file was written against.
 _CATALOG_VERSION = 1
-_CAPTURE_VERSION = 6
+_CAPTURE_VERSION = 7
 
 
 def _shared(name: str, filename: str, min_version: int):
@@ -220,5 +220,90 @@ def on_llm_execution(**kwargs):
 
 
 
+# ── Mobile-app reply suffix ─────────────────────────────────────────────────
+#
+# The Hermes mobile app cannot render the composer readout, so on a turn the app
+# submitted the same live-route text is appended to the reply itself. The text is
+# IDENTICAL to the composer's (same route record, same "non-combo main switched to
+# a combo is a /was:" rule); on every other surface the reply is untouched.
+
+def _turn_client_is_mobile(ctx) -> bool:
+    """True when the running turn was submitted by the Hermes mobile app."""
+    accessor = getattr(ctx, "turn_client", None)
+    if not callable(accessor):
+        return False
+    try:
+        client = accessor()
+    except Exception:
+        return False
+    if not isinstance(client, dict):
+        return False
+    kind = str(client.get("kind") or "").strip().lower()
+    name = str(client.get("name") or "").strip().lower()
+    if kind == "mobile":
+        return True
+    return name in ("hermes-mobile-ios", "hermes-mobile-android")
+
+
+def _suffix_label(route: dict, current_model: str = "") -> str:
+    """The composer-identical text for a recorded route, or "" when none displays.
+
+    Mirrors desktop/plugin.js: ``provider/model`` (◆-free, plain), plus `` /was:``
+    ONLY when the picker's main model is not a combo at all (the router switched a
+    non-combo session to a combo). Every switch UNDER a combo — mid-stream failover,
+    per-request rerouting — is normal combo behavior and stays plain: membership
+    decides, never timing.
+    """
+    model = str(route.get("model") or "").strip()
+    provider = str(route.get("provider") or "").strip()
+    if not model:
+        return ""
+    if provider and provider.lower() != "combo" and not model.startswith(provider + "/"):
+        label = provider.split("-", 1)[0] + "/" + model
+    else:
+        label = model
+    requested = str(route.get("requested") or "").strip()
+    current = current_model
+    if not requested or not current:
+        return label
+    # The picker id may carry a provider prefix (`om-combos/auto/coding`); match
+    # tails so the same prefix-tolerant rule as the chip applies.
+    tail2 = lambda s: "/".join(str(s or "").split("/")[-2:])
+    if requested == current or tail2(requested) == tail2(current) or current.endswith("/" + requested):
+        return label  # the main model IS the combo that produced the route
+    # A combo main (possibly under a provider prefix, `om-combos/auto/coding`): an
+    # upstream switch inside any combo is not a "was". `Hand Picked` is a combo by
+    # definition, matching the desktop chip.
+    stripped = "/".join(current.split("/")[-2:])
+    if _is_combo_model(stripped) or _is_combo_model(current) or current.lower() == "hand picked":
+        return label
+    return label + " /was:"  # non-combo main the router switched to a combo
+
+
+def on_transform_llm_output(**kwargs):
+    """Append the live-route text to replies the mobile app is waiting on."""
+    ctx = _ctx
+    if ctx is None or not _turn_client_is_mobile(ctx):
+        return None
+    text = str(kwargs.get("response_text") or "")
+    if not text:
+        return None
+    capture = _capture_module()
+    if capture is None:
+        return None
+    key = capture.encode_key(kwargs.get("session_id"), kwargs.get("turn_id"))
+    route = capture.route_for_key(key)
+    if not route or route.get("failed"):
+        return None
+    suffix = _suffix_label(route, str(kwargs.get("model") or ""))
+    if not suffix:
+        return None
+    return text + "\n\n" + suffix
+
+
 def register(ctx):
+    global _ctx
+    _ctx = ctx
     ctx.register_middleware("llm_execution", on_llm_execution)
+    if hasattr(ctx, "register_hook"):
+        ctx.register_hook("transform_llm_output", on_transform_llm_output)

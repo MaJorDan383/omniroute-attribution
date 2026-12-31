@@ -132,26 +132,42 @@ def _vendor_for_model(model: str) -> str:
         return ""
 
 
+def _combo_ids() -> list[str]:
+    """Every combo entry point the catalog knows, sorted (empty when unavailable)."""
+    cat = _catalog_module()
+    if cat is None:
+        return []
+    try:
+        known = cat.catalog_offline()
+        if known is None or not getattr(known, "models", None):
+            return []
+        return sorted(known.combos())
+    except Exception:
+        return []
+
+
 @router.get("/active-route")
 def active_route(session: str = ""):
     """The most recently decided OmniRoute combo route for the focused/global session.
 
-    ``session`` is optional: the desktop chip can pass one or more runtime/durable session
-    ids (comma separated) for exact matching. With no usable match we return the global
-    latest, which is the active foreground combo for a single-user desktop.
+    ``session`` is optional: the desktop chip passes runtime/durable session ids in
+    priority order for exact matching. With no usable match we return the global latest,
+    which is explicitly marked as non-session-matched so the desktop chip won't render it.
     """
+    combos = _combo_ids()
     rc = _route_capture()
     if rc is None:
-        return {"ok": True, "route": None}
+        return {"ok": True, "route": None, "combos": combos}
 
     latest = getattr(rc, "latest_route", None)
     if latest is None:
         # Old capture module still imported in this long-running gateway; the new
         # session store + read API land on the next gateway restart.
-        return {"ok": True, "route": None, "restart_required": True}
+        return {"ok": True, "route": None, "restart_required": True, "combos": combos}
 
-    wanted = {s.strip() for s in str(session or "").split(",") if s.strip()}
+    wanted = [s.strip() for s in str(session or "").split(",") if s.strip()]
     route = None
+    matched_session = ""
     session_match = False
     try:
         if wanted:
@@ -160,6 +176,7 @@ def active_route(session: str = ""):
             for sid in wanted:
                 if sid in routes:
                     route = routes[sid]
+                    matched_session = sid
                     session_match = True
                     break
         if route is None:
@@ -168,13 +185,13 @@ def active_route(session: str = ""):
         route = None
 
     if not route:
-        return {"ok": True, "route": None}
+        return {"ok": True, "route": None, "combos": combos}
 
     # A failed turn (5xx/timeout) leaves a failure marker as the session's latest
     # instead of the previous turn's route, so the chip hides rather than showing a
     # model this turn never used. A success overwrites the marker with a real route.
     if route.get("failed"):
-        return {"ok": True, "route": None}
+        return {"ok": True, "route": None, "combos": combos}
 
     provider = str(route.get("provider") or "").strip()
     model = str(route.get("model") or "").strip()
@@ -183,11 +200,10 @@ def active_route(session: str = ""):
         provider = _vendor_for_model(model)
     short = _short_provider(provider)
     label = _format_label(short, model)
-    if route.get("fallback"):
-        # A model failed and OmniRoute switched: mark it. The original model stays
-        # visible in the main model field right of the readout, so "/was:" (which
-        # points at that field) is all the annotation needed — no name repeated.
-        label = f"{label} /was:"
+    # NOTE: the desktop chip appends " /was:" only when the selected main model is
+    # non-combo and the router switched to a combo (fallback destination). A mid-stream
+    # upstream switch inside a combo is not a "was" from the user's perspective (the
+    # main model already is a combo), so the backend does not annotate the label.
     return {
         "ok": True,
         "route": {
@@ -204,6 +220,12 @@ def active_route(session: str = ""):
             # session id matched, so the fallback's route is visible there too.
             "requested": str(route.get("requested") or ""),
             "session_match": bool(session_match),
+            "session_id": matched_session,
             "ts": float(route.get("ts") or 0.0),
         },
+        # The authoritative combo id list, straight from the shared catalog. The
+        # desktop chip uses it to decide whether the picker's main model IS a combo
+        # (no "was") or a non-combo the router switched to a combo ("was", warm) —
+        # without relying on the `auto/` prefix being present in the picker label.
+        "combos": combos,
     }

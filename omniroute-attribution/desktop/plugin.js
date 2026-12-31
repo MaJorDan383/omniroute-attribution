@@ -19,8 +19,11 @@
  * A bare document-wide `querySelector` finds the hidden copy's row first and puts the
  * readout in a subtree nobody can see.
  *
- * The readout only appears in sessions whose main model is an OmniRoute combo
- * (host.state.model starting with "auto/" — the same gate the backend capture uses).
+ * The readout appears only for a recent route that the backend matched to one of the
+ * focused session's ids, and only when either the selection IS that combo, or the
+ * turn reached the combo through Hermes' runtime fallback (route newer than the last
+ * model change). This fails closed across model/session switches instead of reusing
+ * a global or stale route.
  */
 
 import { COMPOSER_AREAS, host, useQuery, useValue } from '@hermes/plugin-sdk'
@@ -28,7 +31,7 @@ import { useEffect, useRef } from 'react'
 import { jsx } from 'react/jsx-runtime'
 
 const ID = 'omniroute-attribution'
-const POLL_MS = 1500
+const POLL_MS = 10000
 const READOUT_CLASS = 'omniroute-live-route'
 const OWNER_CLASS = 'omniroute-live-route-owner'
 // A session-exact route older than this is stale (the session was switched away, or the
@@ -88,10 +91,14 @@ function OmniRouteLive({ ctx }) {
   const ownerId = ownerIdRef.current
 
   const modelId = modelIdOf(currentModel)
-  const isCombo = modelId.startsWith('auto/')
 
-  const sids = [activeSessionId, focusedSessionId, focusedStoredSessionId]
+  const focusedSids = [focusedSessionId, focusedStoredSessionId]
     .filter((s) => typeof s === 'string' && s.trim())
+  // Prefer the focused chat's ids. Use activeSessionId only when focus metadata is
+  // not available; it can otherwise point at a different open session.
+  const sids = focusedSids.length
+    ? focusedSids
+    : [activeSessionId].filter((s) => typeof s === 'string' && s.trim())
   const sessionKey = sids.join('|')
 
   const query = useQuery({
@@ -104,21 +111,60 @@ function OmniRouteLive({ ctx }) {
   })
 
   const route = query.data && query.data.route
-  // Show the readout in two cases:
-  //  1. the session's configured model is an OmniRoute combo (as before), or
-  //  2. this exact session was served by a combo even though its configured model is
-  //     not one — the fallback-destination case. Hermes switches a failing session to
-  //     e.g. `auto/best-coding` at runtime without touching the configured model, so
-  //     gate 1 alone hid every fallback-switched turn. Gate 2 needs a session-exact
-  //     route (`session_match`, never the global-latest fallback) that is recent —
-  //     otherwise another session's stale combo readout would leak in.
+  // The combo id list comes from the backend's shared catalog (the same list the
+  // provider menu is built from) — never guessed from the picker label. Membership
+  // decides the "was" marking, not a prefix check on the model id.
+  const comboSet = query.data && Array.isArray(query.data.combos)
+    ? new Set(query.data.combos)
+    : null
+  // Hermes can surface the picker id with a provider prefix (`om-combos/auto/coding`),
+  // so combo detection checks the full id AND its trailing `vendor/model` tail against
+  // the authoritative list. `Hand Picked` is a combo by definition even when the
+  // catalog snapshot does not list it as an id.
+  const tail2 = (s) => { const p = String(s || '').split('/'); return p.slice(-2).join('/') }
+  const isMainCombo =
+    (comboSet
+      ? comboSet.has(modelId) || comboSet.has(tail2(modelId))
+      : modelId.split('/', 1)[0] === 'auto') ||
+    /^Hand Picked$/i.test(modelId)
+  // A route is displayable only while the backend matched it to one of this composer's
+  // session ids (never the global-latest guess) and it is fresh — a stale readout after
+  // a session/model switch must not leak in.
   const routeAge = route && route.ts ? Date.now() - Number(route.ts) * 1000 : Infinity
-  const comboServed = Boolean(
-    route && route.session_match && routeAge < ROUTE_MAX_AGE_MS,
+  // Show the readout in two cases:
+  //  1. the selected model IS the combo that produced the route (direct combo turn), or
+  //  2. Hermes' router switched the session to a combo at runtime (fallback destination)
+  //     while the configured model stayed non-combo — but only for a route recorded
+  //     AFTER the last selection change, so a pre-switch route can't leak in.
+  // Prefix-tolerant match: the picker id may carry a provider segment the requested
+  // combo id does not (`om-combos/auto/coding` vs `auto/coding`), and vice versa.
+  // "/was:" marks ONE case only: the picker's main model is NOT a combo and the router
+  // switched that non-combo session to a combo. A model change UNDER a combo — mid-stream
+  // failover, per-request rerouting, a different combo taking over the session — is normal
+  // combo behavior: the readout shows the new upstream plainly, never "was", never warm.
+  // Membership decides; time since the last model change is NOT a /was: signal.
+  const isFallbackDestination = Boolean(route && route.requested && !isMainCombo)
+  // Routes are recorded for combo requests only, so a fresh session-matched route plus a
+  // combo main means "this session's combo routed somewhere" — show it (plain). A non-
+  // combo main reaching here means the router fell back to a combo — show it with /was:.
+  const routeMatchesSelection = Boolean(
+    route &&
+    route.session_match &&
+    route.session_id &&
+    sids.includes(route.session_id) &&
+    route.requested &&
+    routeAge < ROUTE_MAX_AGE_MS &&
+    (isMainCombo || isFallbackDestination),
   )
-  const text = route && route.label ? String(route.label).replace(/^◆\s*/, '').trim() : ''
-  const display = (isCombo || comboServed) && text ? text + ' ◆' : ''
-  const isFallback = Boolean(route && route.fallback)
+  // "/was:" is the user-facing marker for "your main model was X, the router used Y".
+  // That only applies when the main model is non-combo and the router fell back to a
+  // combo (isFallbackDestination). Inside a direct combo turn the main model already
+  // names the combo, so a mid-stream upstream switch must NOT append "/was:".
+  const fallbackLabel = isFallbackDestination
+    ? ' /was:'
+    : ''
+  const text = (route && route.label ? String(route.label).replace(/^◆\s*/, '').trim() : '') + fallbackLabel
+  const display = routeMatchesSelection && text ? text + ' ◆' : ''
 
   useEffect(() => {
     const owningRow = (root) =>
@@ -172,8 +218,10 @@ function OmniRouteLive({ ctx }) {
         modelRow.parentNode.insertBefore(el, modelRow)
       }
       if (el.textContent !== display) el.textContent = display
-      // A fallback (model failed, OmniRoute switched) renders warm so it stands out.
-      const color = isFallback
+      // Warm color only for the fallback-destination case (non-combo main -> combo
+      // router switch). Mid-stream upstream switches inside a combo keep the normal
+      // label; the main field still shows the combo.
+      const color = isFallbackDestination
         ? 'var(--ui-warning, #d97706)'
         : 'var(--ui-text-quaternary, var(--ui-text-secondary, currentColor))'
       if (el.style.color !== color) el.style.color = color
@@ -193,15 +241,16 @@ function OmniRouteLive({ ctx }) {
     sync()
 
     return () => {
-      if (observer) observer.disconnect()
-      // Do not remove the span on each data refresh: effects re-run whenever the
-      // route label changes. Only remove it when the SDK owner itself disappears.
-      const owner = ownerRef.current
-      if (!display && (!owner || !owner.isConnected)) {
-        owningRow(document)?.remove()
-      }
+      // Always disconnect: the observer observes the row's parent, and without
+      // disconnecting on re-run/clean-up a new observer is created each time while
+      // the old one keeps firing its stale closure.
+      if (observer) { observer.disconnect(); observer = null }
+      // Remove this instance's readout on clean-up/re-run so a stale span can never
+      // survive into the next render pass.
+      const scope = ownerRef.current?.closest('[data-slot="composer-root"]') || document
+      owningRow(scope)?.remove()
     }
-  }, [display, isFallback, ownerId])
+  }, [display, isFallbackDestination, ownerId])
 
   // A real DOM node is required to own this component/effect in the SDK slot.
   return jsx('span', {
