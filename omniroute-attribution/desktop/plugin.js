@@ -122,10 +122,15 @@ function OmniRouteLive({ ctx }) {
   // the authoritative list. `Hand Picked` is a combo by definition even when the
   // catalog snapshot does not list it as an id.
   const tail2 = (s) => { const p = String(s || '').split('/'); return p.slice(-2).join('/') }
+  // Strip a provider-qualifier prefix (`om-combos/auto` -> `auto`) so 2-segment
+  // prefixed ids and bare `hand-picked` still match the combo list. An UNKNOWN main
+  // (empty id) must never read as a fallback destination — that showed a false /was:.
+  const mainBase = modelId.replace(/^(om-combos|om)\//i, '')
   const isMainCombo =
     (comboSet
-      ? comboSet.has(modelId) || comboSet.has(tail2(modelId))
-      : modelId.split('/', 1)[0] === 'auto') ||
+      ? comboSet.has(mainBase) || comboSet.has(tail2(mainBase)) || comboSet.has(tail2(modelId))
+      : mainBase.split('/', 1)[0] === 'auto') ||
+    /^(Hand[\s_-]?Picked|hand-picked)$/i.test(mainBase) ||
     /^Hand Picked$/i.test(modelId)
   // A route is displayable only while the backend matched it to one of this composer's
   // session ids (never the global-latest guess) and it is fresh — a stale readout after
@@ -143,7 +148,7 @@ function OmniRouteLive({ ctx }) {
   // failover, per-request rerouting, a different combo taking over the session — is normal
   // combo behavior: the readout shows the new upstream plainly, never "was", never warm.
   // Membership decides; time since the last model change is NOT a /was: signal.
-  const isFallbackDestination = Boolean(route && route.requested && !isMainCombo)
+  const isFallbackDestination = Boolean(route && route.requested && modelId && !isMainCombo)
   // Routes are recorded for combo requests only, so a fresh session-matched route plus a
   // combo main means "this session's combo routed somewhere" — show it (plain). A non-
   // combo main reaching here means the router fell back to a combo — show it with /was:.
